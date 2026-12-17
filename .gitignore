@@ -1,0 +1,13 @@
+build/
+.gradle/
+.kotlin/
+local.properties
+local_bootstrap.json
+*.iml
+.idea/
+.DS_Store
+app/build/
+app/build-*/
+apk/
+*.keystore
+*.jks

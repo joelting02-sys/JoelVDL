@@ -1,0 +1,23 @@
+{
+  "manifest_version": 2,
+  "name": "JoelVDL 悬浮下载圆圈",
+  "version": "1.2.0",
+  "description": "在网页视频右上角显示小下载圆圈，配合 JoelVDL APK 后台下载视频。",
+  "permissions": ["<all_urls>"],
+  "content_scripts": [
+    {
+      "matches": ["*://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "joel-video-dl@joel.local",
+      "strict_min_version": "120.0"
+    },
+    "gecko_android": {
+      "strict_min_version": "120.0"
+    }
+  }
+}

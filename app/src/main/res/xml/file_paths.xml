@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="downloads" path="Download/JoelVDL/" />
+    <external-path name="pictures" path="Pictures/JoelVDL/" />
+    <external-path name="legacy_vd_downloads" path="Download/JoelVD/" />
+    <external-path name="legacy_vd_pictures" path="Pictures/JoelVD/" />
+    <external-path name="legacy_downloads" path="Download/JoelVideoDL/" />
+    <external-path name="legacy_pictures" path="Pictures/JoelVideoDL/" />
+    <cache-path name="cache" path="." />
+</paths>
