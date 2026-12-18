@@ -566,4 +566,34 @@ class LibreGetFeatureTest {
         assertEquals(sha, parsed.expectedSha256)
         assertEquals(68_000_000L, parsed.apkSizeBytes)
     }
+
+    @Test
+    fun v210_galleryCoalescing_cleanWebViewUa_and_fakeSegmentFilter() {
+        val now = 1_700_000_000_000L
+        val splitItems = listOf(
+            MediaAsset("a3", "旅行日记 (3/3)", "RedNote", AssetKind.IMAGE, "content://img/3", "3.jpg", "image/jpeg", 200_000L, "https://xhs.test/1", now + 2000),
+            MediaAsset("a2", "旅行日记 (2/3)", "RedNote", AssetKind.IMAGE, "content://img/2", "2.jpg", "image/jpeg", 180_000L, "https://xhs.test/1", now + 1000),
+            MediaAsset("a1", "旅行日记 (1/3)", "RedNote", AssetKind.IMAGE, "content://img/1", "1.jpg", "image/jpeg", 220_000L, "https://xhs.test/1", now),
+            MediaAsset("v1", "独立视频", "X", AssetKind.VIDEO, "content://vid/1", "v.mp4", "video/mp4", 4_000_000L, "https://x.com/u/status/1", now + 5000)
+        )
+        val merged = MediaLibraryRepository.coalesceCarouselAssets(splitItems)
+        assertEquals(2, merged.size)
+        val gallery = merged.first { it.kind == AssetKind.IMAGE }
+        assertEquals("旅行日记", gallery.title)
+        assertEquals(3, gallery.itemCount)
+        assertEquals("content://img/1", gallery.uriString)
+        assertEquals(listOf("content://img/2", "content://img/3"), gallery.extraUris)
+        assertEquals(600_000L, gallery.sizeBytes)
+
+        val rawWvUa = "Mozilla/5.0 (Linux; Android 14; SM-S928B Build/UP1A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.200 Mobile Safari/537.36"
+        val cleanUa = BrowserActivity.sanitizeWebViewUa(rawWvUa)
+        assertFalse(cleanUa.contains("; wv"))
+        assertFalse(cleanUa.contains("Version/4.0"))
+        assertTrue(cleanUa.contains("Chrome/131.0.6778.200"))
+
+        assertTrue(BrowserActivity.isSmallOrFakeSegment("https://video.twimg.com/aud/init.mp4", 786L, "video/mp4"))
+        assertTrue(BrowserActivity.isSmallOrFakeSegment("https://cdn.example.com/v.mp4", 120_000L, "text/html; charset=utf-8"))
+        assertFalse(BrowserActivity.isSmallOrFakeSegment("https://video.twimg.com/vid/720/a.mp4", 4_884_006L, "video/mp4"))
+        assertFalse(BrowserActivity.isSmallOrFakeSegment("https://cdn.example.com/master.m3u8", 1_200L, "application/vnd.apple.mpegurl"))
+    }
 }

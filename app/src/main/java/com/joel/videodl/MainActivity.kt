@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
             val sponsorBlock by AppSettings.sponsorBlock.collectAsState()
             val forceH264 by AppSettings.forceH264.collectAsState()
             val platformSubfolders by AppSettings.platformSubfolders.collectAsState()
+            val autoParseClipboard by AppSettings.autoParseClipboard.collectAsState()
             val quickQuality by AppSettings.quickQuality.collectAsState()
 
             val sysDark = isSystemInDarkTheme()
@@ -168,6 +169,8 @@ class MainActivity : ComponentActivity() {
                     onForceH264Change = { AppSettings.setForceH264(it) },
                     platformSubfolders = platformSubfolders,
                     onPlatformSubfoldersChange = { AppSettings.setPlatformSubfolders(it) },
+                    autoParseClipboard = autoParseClipboard,
+                    onAutoParseClipboardChange = { AppSettings.setAutoParseClipboard(it) },
                     quickQuality = quickQuality,
                     onQuickQualityChange = { AppSettings.setQuickQuality(it) },
                     onCopyFirefoxScript = { copyFirefoxScript() },
@@ -276,7 +279,7 @@ class MainActivity : ComponentActivity() {
                     onOpenTask = { task -> openUri(task.outputUri, task.mimeType) },
                     onShareTask = { task -> shareUri(task.outputUri, task.mimeType) },
                     onOpenAsset = { asset -> openUri(asset.uri, asset.mimeType) },
-                    onShareAsset = { asset -> shareUri(asset.uri, asset.mimeType) },
+                    onShareAsset = { asset -> shareAsset(asset) },
                     onSendAssetToJoelNote = { asset ->
                         val i = MediaLibraryRepository.buildSendToJoelNoteIntent(asset)
                         if (i == null) {
@@ -295,6 +298,15 @@ class MainActivity : ComponentActivity() {
                             this,
                             if (deleteFile) AppStrings.tr("File deleted", "已删除文件")
                             else AppStrings.tr("Removed from library", "已移出媒体库"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onDeleteAssets = { targets, deleteFiles ->
+                        MediaLibraryRepository.removeAssets(this, targets, deleteFiles)
+                        Toast.makeText(
+                            this,
+                            if (deleteFiles) AppStrings.tr("Deleted ${targets.size} items", "已删除 ${targets.size} 项文件")
+                            else AppStrings.tr("Removed ${targets.size} entries", "已移出 ${targets.size} 条记录"),
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -355,7 +367,13 @@ class MainActivity : ComponentActivity() {
         val extracted = LinkExtractor.extractFirstUrl(text)
         if (!extracted.isNullOrBlank() && extracted != urlInput.trim() && extracted != lastPromptedClipUrl) {
             lastPromptedClipUrl = extracted
-            clipboardHintUrl = extracted
+            if (AppSettings.autoParseClipboard.value && !parseState.isLoading) {
+                urlInput = extracted
+                clipboardHintUrl = null
+                parseUrlWhenReady(extracted)
+            } else {
+                clipboardHintUrl = extracted
+            }
         }
     }
 
@@ -710,6 +728,20 @@ class MainActivity : ComponentActivity() {
             startActivity(Intent.createChooser(intent, AppStrings.tr("Open file", "打开文件")))
         } catch (_: Exception) {
             Toast.makeText(this, AppStrings.tr("No app found to open this file", "未找到可打开该文件的应用"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareAsset(asset: MediaAsset) {
+        val uris = asset.allUris
+        if (uris.size > 1) {
+            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = if (asset.kind == AssetKind.IMAGE) "image/*" else "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, AppStrings.tr("Share ${uris.size} items", "分享 ${uris.size} 个文件")))
+        } else {
+            shareUri(asset.uri, asset.mimeType)
         }
     }
 

@@ -1,10 +1,13 @@
 package com.joel.videodl
 
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -69,6 +72,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -170,6 +174,8 @@ fun MainScreen(
     onForceH264Change: (Boolean) -> Unit,
     platformSubfolders: Boolean,
     onPlatformSubfoldersChange: (Boolean) -> Unit,
+    autoParseClipboard: Boolean,
+    onAutoParseClipboardChange: (Boolean) -> Unit,
     quickQuality: String,
     onQuickQualityChange: (String) -> Unit,
     onCopyFirefoxScript: () -> Unit,
@@ -185,11 +191,13 @@ fun MainScreen(
     onOpenAsset: (MediaAsset) -> Unit,
     onShareAsset: (MediaAsset) -> Unit,
     onSendAssetToJoelNote: (MediaAsset) -> Unit,
-    onDeleteAsset: (MediaAsset, Boolean) -> Unit
+    onDeleteAsset: (MediaAsset, Boolean) -> Unit,
+    onDeleteAssets: (List<MediaAsset>, Boolean) -> Unit
 ) {
     var selectedTab by remember { mutableStateOf(MainTab.DOWNLOAD) }
     var showSettingsScreen by remember { mutableStateOf(false) }
     var pendingToolKey by remember { mutableStateOf<String?>(null) }
+    var pendingToolMediaUri by remember { mutableStateOf<Uri?>(null) }
 
     if (showSettingsScreen) {
         SettingsAndCookiesScreen(
@@ -224,6 +232,8 @@ fun MainScreen(
             onForceH264Change = onForceH264Change,
             platformSubfolders = platformSubfolders,
             onPlatformSubfoldersChange = onPlatformSubfoldersChange,
+            autoParseClipboard = autoParseClipboard,
+            onAutoParseClipboardChange = onAutoParseClipboardChange,
             quickQuality = quickQuality,
             onQuickQualityChange = onQuickQualityChange,
             onCopyFirefoxScript = onCopyFirefoxScript
@@ -386,11 +396,13 @@ fun MainScreen(
                     },
                     onOpenTool = { toolKey ->
                         pendingToolKey = toolKey
+                        pendingToolMediaUri = null
                         selectedTab = MainTab.TOOLS
                     },
                     onOpenToolsHub = { selectedTab = MainTab.TOOLS },
                     onOpenQueue = { selectedTab = MainTab.QUEUE },
-                    onOpenTask = onOpenTask
+                    onOpenTask = onOpenTask,
+                    onOpenAsset = onOpenAsset
                 )
                 MainTab.QUEUE -> QueueTab(
                     tasks = tasks,
@@ -407,11 +419,21 @@ fun MainScreen(
                     onOpenAsset = onOpenAsset,
                     onShareAsset = onShareAsset,
                     onSendToNote = onSendAssetToJoelNote,
-                    onDeleteAsset = onDeleteAsset
+                    onDeleteAsset = onDeleteAsset,
+                    onDeleteAssets = onDeleteAssets,
+                    onOpenInStudio = { toolKey, mediaUri ->
+                        pendingToolKey = toolKey
+                        pendingToolMediaUri = mediaUri
+                        selectedTab = MainTab.TOOLS
+                    }
                 )
                 MainTab.TOOLS -> ToolsHubTab(
                     initialToolKey = pendingToolKey,
-                    onConsumeInitialTool = { pendingToolKey = null },
+                    initialMediaUri = pendingToolMediaUri,
+                    onConsumeInitialTool = {
+                        pendingToolKey = null
+                        pendingToolMediaUri = null
+                    },
                     onParseUrl = { url ->
                         onUseClipboardHint(url)
                         selectedTab = MainTab.DOWNLOAD
@@ -505,7 +527,8 @@ private fun ParseTab(
     onOpenTool: (String) -> Unit,
     onOpenToolsHub: () -> Unit,
     onOpenQueue: () -> Unit,
-    onOpenTask: (DownloadTask) -> Unit
+    onOpenTask: (DownloadTask) -> Unit,
+    onOpenAsset: (MediaAsset) -> Unit
 ) {
     val c = PaneloTheme.colors
     var downloadMode by remember { mutableStateOf(DownloadMode.AUTO) }
@@ -618,8 +641,7 @@ private fun ParseTab(
                 ) {
                     SiteBrandMark(
                         platform = PlatformDetector.detect(clipboardHintUrl),
-                        size = 15.dp,
-                        tintOverride = c.accentSoftFg
+                        size = 16.dp
                     )
                     Text(
                         text = clipboardHintUrl,
@@ -834,7 +856,8 @@ private fun ParseTab(
                 options = parseState.options,
                 mode = downloadMode,
                 onSelectQuality = { opt -> onSelectQuality(info, opt) },
-                onEnqueuePlaylist = onEnqueuePlaylist
+                onEnqueuePlaylist = onEnqueuePlaylist,
+                onOpenExistingAsset = onOpenAsset
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1050,10 +1073,16 @@ private fun ParsedResultCard(
     options: List<QualityOption>,
     mode: DownloadMode,
     onSelectQuality: (QualityOption) -> Unit,
-    onEnqueuePlaylist: (List<PlaylistEntryItem>) -> Unit
+    onEnqueuePlaylist: (List<PlaylistEntryItem>) -> Unit,
+    onOpenExistingAsset: (MediaAsset) -> Unit
 ) {
+    val ctx = LocalContext.current
     val c = PaneloTheme.colors
     val lang = LocalAppLanguage.current
+    var existingAsset by remember(info.webpageUrl) { mutableStateOf<MediaAsset?>(null) }
+    LaunchedEffect(info.webpageUrl) {
+        existingAsset = MediaLibraryRepository.findLiveAssetByUrl(ctx, info.webpageUrl)
+    }
     val selectedImages = remember(info.webpageUrl, info.images.size) {
         mutableStateListOf<Int>().apply { addAll(info.images.map { it.index }) }
     }
@@ -1183,6 +1212,45 @@ private fun ParsedResultCard(
 
         if (options.isNotEmpty()) {
             PaneloHairline()
+            existingAsset?.let { found ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(c.successBg)
+                        .border(1.dp, c.successBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = c.successFg,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = tr("Already downloaded", "已下载过该作品"),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.successFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = { onOpenExistingAsset(found) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text(tr("Open", "直接打开"), color = c.successFg, fontSize = 12.5.sp)
+                    }
+                }
+            }
             val availableModes = remember(options) {
                 buildList {
                     if (options.any { !it.isAudioOnly && !it.isImageDownload }) add(DownloadMode.VIDEO)
@@ -1560,21 +1628,32 @@ private fun QueueTab(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LibraryTab(
     assets: List<MediaAsset>,
     onOpenAsset: (MediaAsset) -> Unit,
     onShareAsset: (MediaAsset) -> Unit,
     onSendToNote: (MediaAsset) -> Unit,
-    onDeleteAsset: (MediaAsset, Boolean) -> Unit
+    onDeleteAsset: (MediaAsset, Boolean) -> Unit,
+    onDeleteAssets: (List<MediaAsset>, Boolean) -> Unit,
+    onOpenInStudio: (String, Uri?) -> Unit
 ) {
+    val ctx = LocalContext.current
     val c = PaneloTheme.colors
     val lang = LocalAppLanguage.current
     var search by remember { mutableStateOf("") }
     var kindFilter by remember { mutableStateOf<AssetKind?>(null) }
     var pendingDelete by remember { mutableStateOf<MediaAsset?>(null) }
+    var pendingBatchDelete by remember { mutableStateOf<List<MediaAsset>?>(null) }
     var previewingAsset by remember { mutableStateOf<MediaAsset?>(null) }
+    var selectionMode by remember { mutableStateOf(false) }
+    val selectedIds = remember { mutableStateListOf<String>() }
     val dateFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+
+    LaunchedEffect(Unit) {
+        MediaLibraryRepository.pruneMissingAssets(ctx)
+    }
 
     val filtered = remember(assets, search, kindFilter) {
         val q = search.trim().lowercase()
@@ -1596,15 +1675,81 @@ private fun LibraryTab(
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth()
         )
-        LazyRow(
-            contentPadding = PaddingValues(vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            item {
-                FilterChip(selected = kindFilter == null, onClick = { kindFilter = null }, label = { Text(tr("All (${assets.size})", "全部 (${assets.size})")) })
+            LazyRow(
+                contentPadding = PaddingValues(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                item {
+                    FilterChip(selected = kindFilter == null, onClick = { kindFilter = null }, label = { Text(tr("All (${assets.size})", "全部 (${assets.size})")) })
+                }
+                items(AssetKind.entries) { k ->
+                    FilterChip(selected = kindFilter == k, onClick = { kindFilter = k }, label = { Text(k.displayLabel(lang)) })
+                }
             }
-            items(AssetKind.entries) { k ->
-                FilterChip(selected = kindFilter == k, onClick = { kindFilter = k }, label = { Text(k.displayLabel(lang)) })
+            if (filtered.isNotEmpty()) {
+                TextButton(
+                    onClick = {
+                        selectionMode = !selectionMode
+                        if (!selectionMode) selectedIds.clear()
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(if (selectionMode) tr("Done", "完成") else tr("Select", "多选"))
+                }
+            }
+        }
+
+        if (selectionMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.card)
+                    .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = tr("Selected ${selectedIds.size}", "已选 ${selectedIds.size} 项"),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = c.foreground
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = {
+                            if (selectedIds.size == filtered.size) {
+                                selectedIds.clear()
+                            } else {
+                                selectedIds.clear()
+                                selectedIds.addAll(filtered.map { it.id })
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(if (selectedIds.size == filtered.size) tr("None", "全不选") else tr("All", "全选"))
+                    }
+                    Button(
+                        enabled = selectedIds.isNotEmpty(),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.destructiveFg, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        onClick = {
+                            val chosen = filtered.filter { it.id in selectedIds }
+                            if (chosen.isNotEmpty()) pendingBatchDelete = chosen
+                        },
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text(tr("Delete (${selectedIds.size})", "删除 (${selectedIds.size})"), fontSize = 12.sp)
+                    }
+                }
             }
         }
 
@@ -1619,15 +1764,49 @@ private fun LibraryTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(filtered, key = { it.id }) { asset ->
-                    PaneloCard {
+                    val isSelected = asset.id in selectedIds
+                    PaneloCard(
+                        borderColor = if (selectionMode && isSelected) c.accent else c.border,
+                        modifier = Modifier.combinedClickable(
+                            onClick = {
+                                if (selectionMode) {
+                                    if (isSelected) selectedIds.remove(asset.id) else selectedIds.add(asset.id)
+                                } else {
+                                    previewingAsset = asset
+                                }
+                            },
+                            onLongClick = {
+                                if (!selectionMode) {
+                                    selectionMode = true
+                                    selectedIds.clear()
+                                    selectedIds.add(asset.id)
+                                }
+                            }
+                        )
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.Top
                         ) {
+                            if (selectionMode) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    onCheckedChange = {
+                                        if (isSelected) selectedIds.remove(asset.id) else selectedIds.add(asset.id)
+                                    },
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
+                            }
                             MediaThumbWindow(
                                 asset = asset,
-                                onClick = { previewingAsset = asset }
+                                onClick = {
+                                    if (selectionMode) {
+                                        if (isSelected) selectedIds.remove(asset.id) else selectedIds.add(asset.id)
+                                    } else {
+                                        previewingAsset = asset
+                                    }
+                                }
                             )
                             Column(
                                 modifier = Modifier.weight(1f),
@@ -1637,7 +1816,11 @@ private fun LibraryTab(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    PaneloBadge(asset.kind.displayLabel(lang), BadgeTone.ACCENT)
+                                    PaneloBadge(
+                                        if (asset.itemCount > 1) tr("${asset.itemCount} Photos", "${asset.itemCount} 张图集")
+                                        else asset.kind.displayLabel(lang),
+                                        BadgeTone.ACCENT
+                                    )
                                     PaneloBadge(asset.platform, BadgeTone.NEUTRAL)
                                 }
                                 Text(
@@ -1658,54 +1841,72 @@ private fun LibraryTab(
                             }
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        if (!selectionMode) {
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (asset.kind == AssetKind.AUDIO || asset.kind == AssetKind.VIDEO) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if ((asset.kind == AssetKind.AUDIO || asset.kind == AssetKind.VIDEO) && asset.uri != null) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(c.muted)
+                                                .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                                                .clickable { onOpenInStudio("CLIP_CUTTER", asset.uri) }
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.ContentCut,
+                                                contentDescription = tr("Trim Clip", "剪切"),
+                                                tint = c.foreground,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                                            onClick = { onSendToNote(asset) },
+                                            modifier = Modifier.height(34.dp)
+                                        ) {
+                                            Icon(Icons.Outlined.EditNote, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(tr("Note", "笔记"), fontSize = 12.sp)
+                                        }
+                                    }
                                     OutlinedButton(
                                         shape = RoundedCornerShape(8.dp),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        onClick = { onSendToNote(asset) },
+                                        onClick = { onShareAsset(asset) },
                                         modifier = Modifier.height(34.dp)
+                                    ) { Text(tr("Share", "分享"), fontSize = 12.sp) }
+                                    Button(
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
+                                        onClick = { onOpenAsset(asset) },
+                                        modifier = Modifier.height(34.dp)
+                                    ) { Text(tr("Open", "打开"), fontSize = 12.sp) }
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(c.muted)
+                                            .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                                            .clickable { pendingDelete = asset }
                                     ) {
-                                        Icon(Icons.Outlined.EditNote, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(tr("Note", "笔记"), fontSize = 12.5.sp)
+                                        Icon(
+                                            Icons.Outlined.DeleteOutline,
+                                            contentDescription = tr("Delete", "删除"),
+                                            tint = c.destructiveFg,
+                                            modifier = Modifier.size(17.dp)
+                                        )
                                     }
-                                }
-                                OutlinedButton(
-                                    shape = RoundedCornerShape(8.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    onClick = { onShareAsset(asset) },
-                                    modifier = Modifier.height(34.dp)
-                                ) { Text(tr("Share", "分享"), fontSize = 12.5.sp) }
-                                Button(
-                                    shape = RoundedCornerShape(8.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    onClick = { onOpenAsset(asset) },
-                                    modifier = Modifier.height(34.dp)
-                                ) { Text(tr("Open", "打开"), fontSize = 12.5.sp) }
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(c.muted)
-                                        .border(1.dp, c.border, RoundedCornerShape(8.dp))
-                                        .clickable { pendingDelete = asset }
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.DeleteOutline,
-                                        contentDescription = tr("Delete", "删除"),
-                                        tint = c.destructiveFg,
-                                        modifier = Modifier.size(17.dp)
-                                    )
                                 }
                             }
                         }
@@ -1720,7 +1921,44 @@ private fun LibraryTab(
             asset = asset,
             onDismiss = { previewingAsset = null },
             onOpenExternal = { onOpenAsset(asset) },
-            onShare = { onShareAsset(asset) }
+            onShare = { onShareAsset(asset) },
+            onTrim = if ((asset.kind == AssetKind.VIDEO || asset.kind == AssetKind.AUDIO) && asset.uri != null) {
+                { onOpenInStudio("CLIP_CUTTER", asset.uri) }
+            } else null,
+            onConvert = if ((asset.kind == AssetKind.VIDEO || asset.kind == AssetKind.AUDIO) && asset.uri != null) {
+                { onOpenInStudio("CONVERT", asset.uri) }
+            } else null
+        )
+    }
+
+    pendingBatchDelete?.let { targets ->
+        AlertDialog(
+            onDismissRequest = { pendingBatchDelete = null },
+            title = { Text(tr("Remove ${targets.size} Items", "批量移除 ${targets.size} 项素材")) },
+            text = {
+                Text(
+                    tr(
+                        "Remove only library entries, or permanently delete all ${targets.size} selected items from phone storage.",
+                        "选择仅移除媒体库记录，或同时从手机存储彻底删除所选 ${targets.size} 项文件。"
+                    )
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onDeleteAssets(targets, true)
+                    pendingBatchDelete = null
+                    selectedIds.clear()
+                    selectionMode = false
+                }) { Text(tr("Delete Files", "彻底删除文件")) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    onDeleteAssets(targets, false)
+                    pendingBatchDelete = null
+                    selectedIds.clear()
+                    selectionMode = false
+                }) { Text(tr("Entries Only", "仅移除记录")) }
+            }
         )
     }
 

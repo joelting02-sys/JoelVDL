@@ -159,6 +159,7 @@ private enum class ToolId(
 @Composable
 fun ToolsHubTab(
     initialToolKey: String? = null,
+    initialMediaUri: Uri? = null,
     onConsumeInitialTool: () -> Unit = {},
     onParseUrl: (String) -> Unit,
     onSwitchToQueue: () -> Unit
@@ -168,9 +169,11 @@ fun ToolsHubTab(
     var query by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf(ToolCategory.ALL) }
     var activeTool by remember { mutableStateOf<ToolId?>(null) }
+    var prefillMediaUri by remember { mutableStateOf<Uri?>(null) }
 
-    LaunchedEffect(initialToolKey) {
+    LaunchedEffect(initialToolKey, initialMediaUri) {
         if (!initialToolKey.isNullOrBlank()) {
+            prefillMediaUri = initialMediaUri
             ToolId.entries.firstOrNull { it.name == initialToolKey }?.let { activeTool = it }
             onConsumeInitialTool()
         }
@@ -280,7 +283,10 @@ fun ToolsHubTab(
 
     activeTool?.let { tool ->
         ModalBottomSheet(
-            onDismissRequest = { activeTool = null },
+            onDismissRequest = {
+                activeTool = null
+                prefillMediaUri = null
+            },
             containerColor = c.card
         ) {
             Box(
@@ -312,8 +318,8 @@ fun ToolsHubTab(
                         activeTool = null
                         onSwitchToQueue()
                     })
-                    ToolId.CLIP_CUTTER -> ClipCutterSheetContent()
-                    ToolId.CONVERT -> ConvertMediaSheetContent()
+                    ToolId.CLIP_CUTTER -> ClipCutterSheetContent(initialUri = prefillMediaUri)
+                    ToolId.CONVERT -> ConvertMediaSheetContent(initialUri = prefillMediaUri)
                     ToolId.HLS_MANIFEST -> ManifestDownloadSheetContent(onSwitchToQueue = {
                         activeTool = null
                         onSwitchToQueue()
@@ -1135,10 +1141,10 @@ private fun BatchAndNamiSheetContent(onSwitchToQueue: () -> Unit) {
 }
 
 @Composable
-private fun ClipCutterSheetContent() {
+private fun ClipCutterSheetContent(initialUri: Uri? = null) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var uri by remember { mutableStateOf<Uri?>(null) }
+    var uri by remember(initialUri) { mutableStateOf<Uri?>(initialUri) }
     var startTime by remember { mutableStateOf("00:00:00") }
     var endTime by remember { mutableStateOf("00:00:30") }
     var reencode by remember { mutableStateOf(false) }
@@ -1204,10 +1210,10 @@ private fun ClipCutterSheetContent() {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ConvertMediaSheetContent() {
+private fun ConvertMediaSheetContent(initialUri: Uri? = null) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var uri by remember { mutableStateOf<Uri?>(null) }
+    var uri by remember(initialUri) { mutableStateOf<Uri?>(initialUri) }
     var targetFmt by remember { mutableStateOf("mp3") }
     var scaleHeight by remember { mutableStateOf<Int?>(null) }
     var crf by remember { mutableStateOf<Int?>(null) }

@@ -620,8 +620,14 @@ class DownloadService : Service() {
             )
         }
         notificationManager.notify(
-            NOTIFY_ID + 1,
-            buildCompletedNotification(AppStrings.tr("Completed: $effectiveTitle", "下载完成：$effectiveTitle"), exported.displayName)
+            completedNotifyId(taskId),
+            buildCompletedNotification(
+                taskId = taskId,
+                title = AppStrings.tr("Completed: $effectiveTitle", "下载完成：$effectiveTitle"),
+                fileName = exported.displayName,
+                outputUri = exported.uri,
+                mimeType = exported.mimeType
+            )
         )
     }
 
@@ -658,9 +664,11 @@ class DownloadService : Service() {
             )
         }
 
+        val exportedItems = mutableListOf<Pair<ExportResult, Long>>()
         var lastExported: ExportResult? = null
         var totalSize = 0L
         val total = urls.size
+        val thumbUrl = DownloadRepository.getTask(taskId)?.thumbnailUrl.orEmpty()
         urls.forEachIndexed { idx, fileUrl ->
             val current = DownloadRepository.getTask(taskId)
             if (current == null || current.status == TaskStatus.CANCELED) return
@@ -707,17 +715,35 @@ class DownloadService : Service() {
                 usePictures = isImageDownload,
                 platformLabel = platformLabel
             )
-            totalSize += finalFile.length()
+            val fileLen = finalFile.length()
+            totalSize += fileLen
             lastExported = exported
-            MediaLibraryRepository.addAsset(
-                title = if (total > 1) "$title (${idx + 1}/$total)" else title,
+            exportedItems += (exported to fileLen)
+            if (!isImageDownload || total <= 1) {
+                MediaLibraryRepository.addAsset(
+                    title = if (total > 1) "$title (${idx + 1}/$total)" else title,
+                    platform = platformLabel,
+                    mimeType = exported.mimeType,
+                    uri = exported.uri,
+                    displayName = exported.displayName,
+                    sizeBytes = fileLen,
+                    sourceUrl = sourceUrl,
+                    thumbnailUrl = thumbUrl
+                )
+            }
+        }
+
+        if (isImageDownload && exportedItems.size > 1) {
+            val firstExp = exportedItems.first().first
+            MediaLibraryRepository.addGalleryAsset(
+                title = title,
                 platform = platformLabel,
-                mimeType = exported.mimeType,
-                uri = exported.uri,
-                displayName = exported.displayName,
-                sizeBytes = finalFile.length(),
+                mimeType = firstExp.mimeType,
+                uris = exportedItems.map { it.first.uri },
+                displayName = firstExp.displayName,
+                totalBytes = totalSize,
                 sourceUrl = sourceUrl,
-                thumbnailUrl = DownloadRepository.getTask(taskId)?.thumbnailUrl.orEmpty()
+                thumbnailUrl = thumbUrl
             )
         }
 
@@ -740,9 +766,16 @@ class DownloadService : Service() {
                 sizeBytes = totalSize
             )
         }
+        val firstOutput = exportedItems.firstOrNull()?.first ?: finalExported
         notificationManager.notify(
-            NOTIFY_ID + 1,
-            buildCompletedNotification(AppStrings.tr("Completed: $title", "下载完成：$title"), finalExported.displayName)
+            completedNotifyId(taskId),
+            buildCompletedNotification(
+                taskId = taskId,
+                title = AppStrings.tr("Completed: $title", "下载完成：$title"),
+                fileName = if (exportedItems.size > 1) AppStrings.tr("${exportedItems.size} photos saved", "已保存 ${exportedItems.size} 张原图") else finalExported.displayName,
+                outputUri = firstOutput.uri,
+                mimeType = firstOutput.mimeType
+            )
         )
     }
 
@@ -1200,20 +1233,61 @@ class DownloadService : Service() {
             .build()
     }
 
-    private fun buildCompletedNotification(title: String, fileName: String): Notification {
-        val openIntent = PendingIntent.getActivity(
+    private fun completedNotifyId(taskId: String): Int = NOTIFY_ID + 10 + (taskId.hashCode() and 0x7FFF)
+
+    private fun buildCompletedNotification(
+        taskId: String,
+        title: String,
+        fileName: String,
+        outputUri: Uri?,
+        mimeType: String
+    ): Notification {
+        val reqBase = (taskId.hashCode() and 0x3FFF) * 4
+        val fallbackOpen = PendingIntent.getActivity(
             this,
-            1,
+            reqBase + 1,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
             .setContentText(AppStrings.tr("Saved: $fileName", "已保存：$fileName"))
-            .setContentIntent(openIntent)
             .setAutoCancel(true)
-            .build()
+
+        if (outputUri != null) {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(outputUri, mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val viewPi = PendingIntent.getActivity(
+                this,
+                reqBase + 2,
+                viewIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, outputUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val shareChooser = Intent.createChooser(sendIntent, AppStrings.tr("Share", "分享")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val sharePi = PendingIntent.getActivity(
+                this,
+                reqBase + 3,
+                shareChooser,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder
+                .setContentIntent(viewPi)
+                .addAction(0, AppStrings.tr("Open", "打开"), viewPi)
+                .addAction(0, AppStrings.tr("Share", "分享"), sharePi)
+        } else {
+            builder.setContentIntent(fallbackOpen)
+        }
+        return builder.build()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

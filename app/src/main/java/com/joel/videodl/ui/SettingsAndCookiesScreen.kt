@@ -108,6 +108,8 @@ fun SettingsAndCookiesScreen(
     onForceH264Change: (Boolean) -> Unit,
     platformSubfolders: Boolean,
     onPlatformSubfoldersChange: (Boolean) -> Unit,
+    autoParseClipboard: Boolean,
+    onAutoParseClipboardChange: (Boolean) -> Unit,
     quickQuality: String,
     onQuickQualityChange: (String) -> Unit,
     onCopyFirefoxScript: () -> Unit
@@ -400,6 +402,12 @@ fun SettingsAndCookiesScreen(
                     tr("Automatically skip sponsor segments", "自动跳过视频赞助广告片段"),
                     sponsorBlock,
                     onSponsorBlockChange
+                )
+                SettingToggleRow(
+                    tr("Auto-parse copied links", "切回应用自动解析剪贴板链接"),
+                    tr("Pre-parse newly copied media URLs automatically on resume", "复制新链接打开应用时自动后台预解析画质"),
+                    autoParseClipboard,
+                    onAutoParseClipboardChange
                 )
                 SettingToggleRow(
                     tr("Subfolders by Platform", "按平台分文件夹保存"),

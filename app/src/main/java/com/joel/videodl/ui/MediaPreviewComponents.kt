@@ -25,15 +25,19 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -241,12 +245,11 @@ fun MediaThumbWindow(
             }
         }
 
-        // Bottom-right overlay pill indicating previewability / duration
         val durText = MediaThumbnailLoader.formatDuration(loaded?.durationSec ?: 0L)
         val badgeText = when (asset.kind) {
             AssetKind.VIDEO -> if (durText.isNotEmpty()) "▶ $durText" else "▶"
             AssetKind.AUDIO -> if (durText.isNotEmpty()) "♪ $durText" else "♪"
-            AssetKind.IMAGE -> "IMG"
+            AssetKind.IMAGE -> if (asset.itemCount > 1) "${asset.itemCount}P" else "IMG"
             AssetKind.DOC -> "DOC"
         }
         Box(
@@ -254,7 +257,7 @@ fun MediaThumbWindow(
                 .align(Alignment.BottomEnd)
                 .padding(4.dp)
                 .clip(RoundedCornerShape(4.dp))
-                .background(Color.Black.copy(alpha = 0.66f))
+                .background(Color.Black.copy(alpha = 0.68f))
                 .padding(horizontal = 4.dp, vertical = 1.dp)
         ) {
             Text(
@@ -273,17 +276,20 @@ fun MediaQuickPreviewDialog(
     asset: MediaAsset,
     onDismiss: () -> Unit,
     onOpenExternal: () -> Unit,
-    onShare: () -> Unit
+    onShare: () -> Unit,
+    onTrim: (() -> Unit)? = null,
+    onConvert: (() -> Unit)? = null
 ) {
     val ctx = LocalContext.current
     val c = PaneloTheme.colors
+    val galleryUris = remember(asset.id, asset.uriString, asset.extraUris) { asset.allUris }
     var highResImg by remember(asset.id) { mutableStateOf<ImageBitmap?>(null) }
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
 
-    if (asset.kind == AssetKind.IMAGE && asset.uri != null) {
+    if (asset.kind == AssetKind.IMAGE && galleryUris.size == 1) {
         LaunchedEffect(asset.id) {
             highResImg = withContext(Dispatchers.IO) {
-                MediaThumbnailLoader.decodeScaledImage(ctx, asset.uri!!, 1280)
+                MediaThumbnailLoader.decodeScaledImage(ctx, galleryUris.first(), 1280)
             }
         }
     }
@@ -326,6 +332,7 @@ fun MediaQuickPreviewDialog(
                         Text(
                             text = buildString {
                                 append(asset.platform)
+                                if (asset.itemCount > 1) append(" · ${asset.itemCount}P")
                                 if (asset.sizeBytes > 0) append(" · ${FormatOptions.formatBytes(asset.sizeBytes)}")
                             },
                             fontFamily = PaneloTheme.fonts.monoRegular,
@@ -342,7 +349,7 @@ fun MediaQuickPreviewDialog(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 200.dp, max = 340.dp)
+                        .heightIn(min = 200.dp, max = 360.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF0D0F13))
                         .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
@@ -383,6 +390,38 @@ fun MediaQuickPreviewDialog(
                                 }
                             }
                         }
+                        asset.kind == AssetKind.IMAGE && galleryUris.size > 1 -> {
+                            val pagerState = rememberPagerState(pageCount = { galleryUris.size })
+                            Box(modifier = Modifier.fillMaxWidth().height(320.dp)) {
+                                HorizontalPager(
+                                    state = pagerState,
+                                    modifier = Modifier.fillMaxSize()
+                                ) { page ->
+                                    val pageUri = galleryUris[page]
+                                    AsyncImage(
+                                        model = pageUri,
+                                        contentDescription = "${asset.title} #${page + 1}",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(8.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color.Black.copy(alpha = 0.68f))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "${pagerState.currentPage + 1} / ${galleryUris.size}",
+                                        fontFamily = PaneloTheme.fonts.monoMedium,
+                                        fontSize = 11.sp,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
                         asset.kind == AssetKind.IMAGE && highResImg != null -> {
                             Image(
                                 bitmap = highResImg!!,
@@ -417,6 +456,44 @@ fun MediaQuickPreviewDialog(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if ((asset.kind == AssetKind.VIDEO || asset.kind == AssetKind.AUDIO) && (onTrim != null || onConvert != null)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (onTrim != null) {
+                            OutlinedButton(
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                onClick = {
+                                    onDismiss()
+                                    onTrim()
+                                },
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Icon(Icons.Outlined.ContentCut, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(tr("Trim Clip", "剪切片段"), fontSize = 12.5.sp)
+                            }
+                        }
+                        if (onConvert != null) {
+                            OutlinedButton(
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                onClick = {
+                                    onDismiss()
+                                    onConvert()
+                                },
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Icon(Icons.Outlined.SwapHoriz, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(tr("Convert / MP3", "转码 / 转 MP3"), fontSize = 12.5.sp)
                             }
                         }
                     }

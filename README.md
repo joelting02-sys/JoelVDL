@@ -1,8 +1,18 @@
-# JoelVDL v2.0.5
+# JoelVDL v2.1.0
 
 自用 Android 音视频、图集与媒体工具箱（融合 LibreGet 全功能生态与 Panelo UI 极简平面设计规范，纯本地直连，无中转、无广告；开源托管于 [joelting02-sys/JoelVDL](https://github.com/joelting02-sys/JoelVDL)）。
 
-## 核心特性 (v2.0.5)
+## 核心特性 (v2.1.0)
+
+- **媒体库图集归拢、滑动预览、一键直传工坊与多选清理 (`v2.1.0`)**：
+  - 同一次下载的小红书/抖音/X 多图自动收拢为 **1 张图集卡片（`NP` 角标）**，历史分散条目启动时自动归并；点缩略图小窗可左右滑动翻看全套原图，分享时自动多图批量发送。
+  - 媒体库预览小窗与音视频卡片新增 **「剪切 / 转码」** 一键直达入口，直接带入当前作品 URI 进 FFmpeg 剪切/转码工坊；打开媒体库自动剔除外部已删的失效空壳记录，并支持长按/点击进入批量多选删除。
+- **剪贴板自动预解析与防重下载提醒 (`v2.1.0`)**：
+  - 切回 App 检测到新复制链接时默认自动填入并后台预解析（可在设置开关）；若媒体库已存在该作品且本地文件仍在，解析卡片顶部提示「已下载过 · 直接打开」。
+- **内置嗅探浏览器单手重构与 OAuth 兼容 (`v2.1.0`)**：
+  - 地址栏、一键剪贴板粘贴、桌面/移动 UA 切换与嗅探按钮全面下沉至底部拇指区；剥离 WebView `; wv`/`Version/4.0` 标识并开启多窗口 OAuth 登录弹窗与三方 Cookie 同步；异步探测直链体积并过滤 `<32KB` 伪分片与 HTML 误报，屏蔽外跳 App Scheme。
+- **细节精修 (`v2.1.0`)**：
+  - 修复剪贴板提示条对彩色平台图标误染单色的问题；下载完成通知直接提供「打开 / 分享」快捷按钮。
 
 - **首页极简去噪、下拉画质/模式选择与字体锁定 (`v2.0.5`)**：
   - 正式定名 **`JoelVDL`**（保留包名 `com.joel.videodl` 无损覆盖更新），移除首页装饰性编号与 `LOCAL · NO PROXY` 标签，界面干净克制。
@@ -61,4 +71,4 @@
 ## 构建说明
 
 - 使用 `gradlew.bat testDebugUnitTest assembleRelease`（`arm64-v8a`，需配置与设备一致的 `debug.keystore`）。
-- 构建产物已归档于 `apk/JoelVDL-v2.0.5.apk`（同步发布至 [GitHub Releases](https://github.com/joelting02-sys/JoelVDL/releases)）。
+- 构建产物已归档于 `apk/JoelVDL-v2.1.0.apk`（同步发布至 [GitHub Releases](https://github.com/joelting02-sys/JoelVDL/releases)）。

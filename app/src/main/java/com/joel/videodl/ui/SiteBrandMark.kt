@@ -38,12 +38,11 @@ fun SiteBrandMark(
         else -> null
     }
     if (res != null) {
-        val monoTint = if (tintOverride != null) {
-            ColorFilter.tint(tintOverride)
-        } else if (platform == PlatformKind.X || platform == PlatformKind.TIKTOK) {
-            ColorFilter.tint(c.foreground)
-        } else {
-            null
+        val isMonochromeVector = platform == PlatformKind.X || platform == PlatformKind.TIKTOK
+        val monoTint = when {
+            isMonochromeVector && tintOverride != null -> ColorFilter.tint(tintOverride)
+            isMonochromeVector -> ColorFilter.tint(c.foreground)
+            else -> null
         }
         Image(
             painter = painterResource(res),

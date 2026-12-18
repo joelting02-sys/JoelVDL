@@ -38,6 +38,7 @@ object AppSettings {
     private const val KEY_FONT_PRESET = "font_preset"
     private const val KEY_APP_LANGUAGE = "app_language"
     private const val KEY_AUTO_CHECK_UPDATE = "auto_check_app_update"
+    private const val KEY_AUTO_PARSE_CLIPBOARD = "auto_parse_clipboard"
 
     private lateinit var prefs: SharedPreferences
 
@@ -84,6 +85,9 @@ object AppSettings {
     private val _autoCheckUpdate = MutableStateFlow(true)
     val autoCheckUpdate: StateFlow<Boolean> = _autoCheckUpdate.asStateFlow()
 
+    private val _autoParseClipboard = MutableStateFlow(true)
+    val autoParseClipboard: StateFlow<Boolean> = _autoParseClipboard.asStateFlow()
+
     fun init(context: Context) {
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _threads.value = prefs.getInt(KEY_THREADS, 8).let { if (it in listOf(1, 4, 8, 16)) it else 8 }
@@ -106,6 +110,7 @@ object AppSettings {
         _language.value = prefs.getString(KEY_APP_LANGUAGE, "en")
             ?.takeIf { it == "en" || it == "zh" } ?: "en"
         _autoCheckUpdate.value = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
+        _autoParseClipboard.value = prefs.getBoolean(KEY_AUTO_PARSE_CLIPBOARD, true)
     }
 
     fun setThreads(value: Int) {
@@ -183,6 +188,11 @@ object AppSettings {
     fun setAutoCheckUpdate(enabled: Boolean) {
         _autoCheckUpdate.value = enabled
         if (::prefs.isInitialized) prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, enabled).apply()
+    }
+
+    fun setAutoParseClipboard(enabled: Boolean) {
+        _autoParseClipboard.value = enabled
+        if (::prefs.isInitialized) prefs.edit().putBoolean(KEY_AUTO_PARSE_CLIPBOARD, enabled).apply()
     }
 
     fun quickQualityOption(): QualityOption {
