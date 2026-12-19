@@ -643,6 +643,56 @@ object LocalToolsEngine {
         }
     }
 
+    fun downloadImageToGallery(
+        context: Context,
+        imageUrl: String,
+        filePrefix: String,
+        referer: String? = DouyinExtractor.REFERER
+    ): SavedOutput {
+        val conn = (java.net.URL(imageUrl).openConnection() as java.net.HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15_000
+            readTimeout = 25_000
+            setRequestProperty("User-Agent", DouyinExtractor.DESKTOP_UA)
+            if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+        }
+        val bytes = try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            conn.inputStream.use { it.readBytes() }
+        } finally {
+            conn.disconnect()
+        }
+        if (bytes.isEmpty()) throw IllegalStateException("空图片响应")
+        val ext = when {
+            bytes.size >= 4 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte() -> "gif"
+            bytes.size >= 8 && (bytes[0].toInt() and 0xFF) == 0x89 && bytes[1] == 'P'.code.toByte() && bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte() -> "png"
+            bytes.size >= 12 && bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+                bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() && bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte() -> "webp"
+            else -> "jpg"
+        }
+        val hash = MessageDigest.getInstance("MD5")
+            .digest(imageUrl.toByteArray(Charsets.UTF_8))
+            .toHex()
+            .take(8)
+        val safePrefix = sanitizeFileName(filePrefix).take(28).ifEmpty { "douyin_media" }
+        val fileName = "${safePrefix}_$hash.$ext"
+        val mime = guessMime(ext)
+        val saved = saveBytesToPublic(context, fileName, mime, usePictures = true) { out ->
+            out.write(bytes)
+        }
+        MediaLibraryRepository.addAsset(
+            title = safePrefix,
+            platform = "抖音",
+            mimeType = mime,
+            uri = saved.uri,
+            displayName = saved.displayName,
+            sizeBytes = saved.sizeBytes,
+            sourceUrl = imageUrl
+        )
+        return saved
+    }
+
     fun exportTextToDownloads(context: Context, fileName: String, mimeType: String, content: String): SavedOutput {
         return saveBytesToPublic(context, sanitizeFileName(fileName), mimeType, usePictures = false) { out ->
             out.write(content.toByteArray(Charsets.UTF_8))

@@ -73,6 +73,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -108,11 +109,45 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class CreatorWorkCard(
+    val id: String,
+    val url: String,
+    val title: String,
+    val coverUrl: String?,
+    val durationSec: Int,
+    val diggCount: Long,
+    val isNote: Boolean,
+    val isStory: Boolean,
+    val hasLivePhoto: Boolean,
+    val imageCount: Int,
+    val mediaOption: QualityOption? = null,
+    val referer: String? = null
+)
+
+data class CreatorProfileUi(
+    val platform: PlatformKind,
+    val profileId: String,
+    val name: String,
+    val subtitle: String,
+    val avatarUrl: String?,
+    val bio: String,
+    val followerCount: Long,
+    val totalCount: Long,
+    val works: List<CreatorWorkCard>,
+    val hasMore: Boolean,
+    val nextCursor: String?,
+    val isLoadingMore: Boolean = false,
+    val isLoadingAll: Boolean = false,
+    val loadError: String? = null
+)
+
 data class ParseUiState(
     val isLoading: Boolean = false,
     val info: ParsedMedia? = null,
     val options: List<QualityOption> = emptyList(),
-    val error: String? = null
+    val error: String? = null,
+    val profile: CreatorProfileUi? = null,
+    val needsDouyinLogin: Boolean = false
 )
 
 private enum class MainTab(val en: String, val zh: String, val icon: ImageVector) {
@@ -144,6 +179,10 @@ fun MainScreen(
     onPasteAndParseClick: () -> Unit,
     onParseClick: () -> Unit,
     onOpenBrowser: (String?) -> Unit,
+    onOpenDouyinLogin: (String?) -> Unit = {},
+    onLoadMoreProfile: (Boolean) -> Unit = {},
+    onStopLoadAllProfile: () -> Unit = {},
+    onEnqueueCreatorWorks: (CreatorProfileUi, List<CreatorWorkCard>) -> Unit = { _, _ -> },
     engineState: EngineState,
     parseState: ParseUiState,
     tasks: List<DownloadTask>,
@@ -198,6 +237,7 @@ fun MainScreen(
     var showSettingsScreen by remember { mutableStateOf(false) }
     var pendingToolKey by remember { mutableStateOf<String?>(null) }
     var pendingToolMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingToolUrl by remember { mutableStateOf<String?>(null) }
 
     if (showSettingsScreen) {
         SettingsAndCookiesScreen(
@@ -380,6 +420,13 @@ fun MainScreen(
                     onPasteAndParseClick = onPasteAndParseClick,
                     onParseClick = onParseClick,
                     onOpenBrowser = onOpenBrowser,
+                    onOpenDouyinLogin = onOpenDouyinLogin,
+                    onLoadMoreProfile = onLoadMoreProfile,
+                    onStopLoadAllProfile = onStopLoadAllProfile,
+                    onEnqueueCreatorWorks = { prof, selected ->
+                        onEnqueueCreatorWorks(prof, selected)
+                        selectedTab = MainTab.QUEUE
+                    },
                     engineReady = engineState is EngineState.Ready,
                     parseState = parseState,
                     appUpdateState = appUpdateState,
@@ -397,6 +444,13 @@ fun MainScreen(
                     onOpenTool = { toolKey ->
                         pendingToolKey = toolKey
                         pendingToolMediaUri = null
+                        pendingToolUrl = null
+                        selectedTab = MainTab.TOOLS
+                    },
+                    onOpenToolWithUrl = { toolKey, targetUrl ->
+                        pendingToolKey = toolKey
+                        pendingToolMediaUri = null
+                        pendingToolUrl = targetUrl
                         selectedTab = MainTab.TOOLS
                     },
                     onOpenToolsHub = { selectedTab = MainTab.TOOLS },
@@ -430,10 +484,13 @@ fun MainScreen(
                 MainTab.TOOLS -> ToolsHubTab(
                     initialToolKey = pendingToolKey,
                     initialMediaUri = pendingToolMediaUri,
+                    initialUrl = pendingToolUrl,
                     onConsumeInitialTool = {
                         pendingToolKey = null
                         pendingToolMediaUri = null
+                        pendingToolUrl = null
                     },
+                    onOpenDouyinLogin = onOpenDouyinLogin,
                     onParseUrl = { url ->
                         onUseClipboardHint(url)
                         selectedTab = MainTab.DOWNLOAD
@@ -516,6 +573,10 @@ private fun ParseTab(
     onPasteAndParseClick: () -> Unit,
     onParseClick: () -> Unit,
     onOpenBrowser: (String?) -> Unit,
+    onOpenDouyinLogin: (String?) -> Unit,
+    onLoadMoreProfile: (Boolean) -> Unit,
+    onStopLoadAllProfile: () -> Unit,
+    onEnqueueCreatorWorks: (CreatorProfileUi, List<CreatorWorkCard>) -> Unit,
     engineReady: Boolean,
     parseState: ParseUiState,
     appUpdateState: AppUpdateState,
@@ -525,6 +586,7 @@ private fun ParseTab(
     onSelectQuality: (ParsedMedia, QualityOption) -> Unit,
     onEnqueuePlaylist: (List<PlaylistEntryItem>) -> Unit,
     onOpenTool: (String) -> Unit,
+    onOpenToolWithUrl: (String, String) -> Unit,
     onOpenToolsHub: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenTask: (DownloadTask) -> Unit,
@@ -838,28 +900,53 @@ private fun ParseTab(
             ) {
                 Text(tr("Parse Failed", "解析失败"), style = MaterialTheme.typography.titleSmall, color = c.destructiveFg)
                 Text(parseState.error, style = MaterialTheme.typography.bodySmall, color = c.destructiveFg)
-                OutlinedButton(
-                    shape = RoundedCornerShape(8.dp),
-                    onClick = { onOpenBrowser(urlInput.trim().takeIf { it.startsWith("http") }) }
-                ) {
-                    Icon(Icons.Outlined.Language, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(tr("Open in Sniff Browser", "在内置浏览器中打开嗅探"))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (parseState.needsDouyinLogin || detectedPlatform == PlatformKind.DOUYIN) {
+                        Button(
+                            shape = RoundedCornerShape(8.dp),
+                            onClick = { onOpenDouyinLogin(urlInput.trim().takeIf { it.startsWith("http") }) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(tr("Login Douyin", "登录抖音同步 Cookie"), maxLines = 1, fontSize = 12.5.sp)
+                        }
+                    }
+                    OutlinedButton(
+                        shape = RoundedCornerShape(8.dp),
+                        onClick = { onOpenBrowser(urlInput.trim().takeIf { it.startsWith("http") }) },
+                        modifier = if (parseState.needsDouyinLogin || detectedPlatform == PlatformKind.DOUYIN) Modifier.weight(0.8f) else Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Language, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("Sniff Browser", "嗅探浏览器"), maxLines = 1, fontSize = 12.5.sp)
+                    }
                 }
             }
         }
 
+        val profile = parseState.profile
         val info = parseState.info
-        if (info != null) {
+        if (profile != null) {
+            CreatorProfileCard(
+                profile = profile,
+                onLoadMore = { onLoadMoreProfile(false) },
+                onLoadAll = { onLoadMoreProfile(true) },
+                onStopLoadAll = onStopLoadAllProfile,
+                onEnqueueSelected = { selected -> onEnqueueCreatorWorks(profile, selected) },
+                onOpenDouyinLogin = { onOpenDouyinLogin(urlInput.trim().takeIf { it.startsWith("http") }) },
+                onInspectWork = { workUrl -> onUseClipboardHint(workUrl) }
+            )
+        } else if (info != null) {
             ParsedResultCard(
                 info = info,
                 options = parseState.options,
                 mode = downloadMode,
                 onSelectQuality = { opt -> onSelectQuality(info, opt) },
                 onEnqueuePlaylist = onEnqueuePlaylist,
-                onOpenExistingAsset = onOpenAsset
+                onOpenExistingAsset = onOpenAsset,
+                onOpenDouyinComments = { onOpenToolWithUrl("DOUYIN_COMMENTS", info.webpageUrl) }
             )
         } else {
+            val pinnedKeys by AppSettings.pinnedTools.collectAsState()
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -873,7 +960,7 @@ private fun ParseTab(
                         color = c.foreground
                     )
                     Text(
-                        text = tr("All 16 tools →", "全部 16 项 →"),
+                        text = tr("All 18 tools →", "全部 18 项 →"),
                         fontFamily = PaneloTheme.fonts.sansMedium,
                         fontSize = 12.5.sp,
                         color = c.accent,
@@ -884,24 +971,48 @@ private fun ParseTab(
                     )
                 }
 
+                if (pinnedKeys.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(pinnedKeys.toList().take(4)) { key ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { onOpenTool(key) },
+                                label = {
+                                    Text(
+                                        when (key) {
+                                            "DOUYIN_PROFILE" -> tr("Douyin Profile", "抖音主页下载")
+                                            "DOUYIN_COMMENTS" -> tr("Douyin Comments", "抖音评论表情")
+                                            "X_THREAD" -> tr("X Thread", "X 长推")
+                                            "X_PROFILE" -> tr("X Profile", "X 主页")
+                                            else -> key.replace('_', ' ')
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     BentoToolTile(
-                        title = tr("X Thread & Card", "X 长推与卡片"),
-                        tag = "THREAD · PNG",
-                        subtitle = tr("Unroll thread MD or PNG card", "展开长推 MD 或高质感分享图"),
-                        onClick = { onOpenTool("X_THREAD") },
-                        iconContent = { SiteBrandMark(PlatformKind.X, size = 16.dp) },
+                        title = tr("Douyin Profile", "抖音主页全量下载"),
+                        tag = "BATCH · LIVE",
+                        subtitle = tr("Browse & pull creator works", "看全部作品并一键勾选下载"),
+                        onClick = { onOpenTool("DOUYIN_PROFILE") },
+                        iconContent = { SiteBrandMark(PlatformKind.DOUYIN, size = 16.dp) },
                         modifier = Modifier.weight(1f)
                     )
                     BentoToolTile(
-                        title = tr("Video Search", "全网视频直搜"),
-                        tag = "YT · BILI",
-                        subtitle = tr("Search & grab YouTube / Bili", "免切 App 搜片直下音视频"),
-                        onClick = { onOpenTool("VIDEO_SEARCH") },
-                        iconContent = { SiteBrandMark(PlatformKind.YOUTUBE, size = 16.dp) },
+                        title = tr("Douyin Comments", "抖音评论与表情"),
+                        tag = "STICKER · CSV",
+                        subtitle = tr("Comments, replies & stickers", "抓评论回复并点下表情包"),
+                        onClick = { onOpenTool("DOUYIN_COMMENTS") },
+                        iconContent = {
+                            Icon(Icons.Outlined.Forum, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1068,13 +1179,231 @@ private fun BentoToolTile(
 }
 
 @Composable
+private fun CreatorProfileCard(
+    profile: CreatorProfileUi,
+    onLoadMore: () -> Unit,
+    onLoadAll: () -> Unit,
+    onStopLoadAll: () -> Unit,
+    onEnqueueSelected: (List<CreatorWorkCard>) -> Unit,
+    onOpenDouyinLogin: () -> Unit,
+    onInspectWork: (String) -> Unit
+) {
+    val c = PaneloTheme.colors
+    var filter by remember(profile.profileId) { mutableStateOf("all") } // all | video | note
+    val selectedIds = remember(profile.profileId, profile.works.size) {
+        mutableStateListOf<String>().apply { addAll(profile.works.map { it.id }) }
+    }
+    val filteredWorks = remember(profile.works, filter) {
+        when (filter) {
+            "video" -> profile.works.filter { !it.isNote }
+            "note" -> profile.works.filter { it.isNote }
+            else -> profile.works
+        }
+    }
+    val visibleSelected = filteredWorks.filter { it.id in selectedIds }
+
+    PaneloCard {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (!profile.avatarUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = profile.avatarUrl,
+                    contentDescription = profile.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(c.muted)
+                        .border(1.dp, c.border, CircleShape)
+                )
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(profile.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    PaneloBadge(
+                        if (profile.platform == PlatformKind.DOUYIN) tr("Douyin", "抖音主页") else "X",
+                        BadgeTone.ACCENT
+                    )
+                }
+                Text(
+                    buildString {
+                        append(profile.subtitle)
+                        if (profile.followerCount > 0L) append(" · 粉丝 ${FormatOptions.formatCount(profile.followerCount)}")
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.mutedForeground
+                )
+            }
+        }
+
+        if (profile.bio.isNotBlank()) {
+            Text(profile.bio, style = MaterialTheme.typography.bodySmall, color = c.mutedForeground, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+
+        if (!profile.loadError.isNullOrBlank()) {
+            PaneloCard(backgroundColor = c.destructiveBg, borderColor = c.destructiveBorder, contentPadding = PaddingValues(10.dp)) {
+                Text(profile.loadError, style = MaterialTheme.typography.bodySmall, color = c.destructiveFg)
+                if (profile.platform == PlatformKind.DOUYIN) {
+                    Button(shape = RoundedCornerShape(8.dp), onClick = onOpenDouyinLogin, modifier = Modifier.fillMaxWidth()) {
+                        Text(tr("Login Douyin to Load Works", "登录抖音并同步 Cookie"))
+                    }
+                }
+            }
+        }
+
+        if (profile.works.isNotEmpty()) {
+            PaneloHairline()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "all" to tr("All (${profile.works.size})", "全部 ${profile.works.size}"),
+                        "video" to tr("Video", "视频"),
+                        "note" to tr("Photo/Live", "图文实况")
+                    ).forEach { (key, label) ->
+                        FilterChip(selected = filter == key, onClick = { filter = key }, label = { Text(label, fontSize = 11.5.sp) })
+                    }
+                }
+                TextButton(onClick = {
+                    val allSelected = filteredWorks.isNotEmpty() && filteredWorks.all { it.id in selectedIds }
+                    if (allSelected) {
+                        selectedIds.removeAll(filteredWorks.map { it.id }.toSet())
+                    } else {
+                        filteredWorks.forEach { if (it.id !in selectedIds) selectedIds.add(it.id) }
+                    }
+                }) {
+                    Text(
+                        if (filteredWorks.isNotEmpty() && filteredWorks.all { it.id in selectedIds }) tr("None", "全不选")
+                        else tr("All", "全选"),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            Button(
+                enabled = visibleSelected.isNotEmpty(),
+                shape = RoundedCornerShape(10.dp),
+                onClick = { onEnqueueSelected(visibleSelected) },
+                modifier = Modifier.fillMaxWidth().height(44.dp)
+            ) {
+                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(tr("Download Selected (${visibleSelected.size})", "一键下载已选作品 (${visibleSelected.size})"))
+            }
+
+            val chunks = filteredWorks.chunked(2)
+            chunks.forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    row.forEach { work ->
+                        val checked = work.id in selectedIds
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(c.muted)
+                                .border(if (checked) 2.dp else 1.dp, if (checked) c.accent else c.border, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    if (checked) selectedIds.remove(work.id) else selectedIds.add(work.id)
+                                }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(4f / 3f)
+                                    .background(c.background)
+                            ) {
+                                if (!work.coverUrl.isNullOrBlank()) {
+                                    AsyncImage(
+                                        model = work.coverUrl,
+                                        contentDescription = work.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(4.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (checked) c.accent else Color.Black.copy(alpha = 0.58f))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Text(if (checked) "✓" else " ", color = Color.White, fontSize = 10.sp)
+                                }
+                                val badge = when {
+                                    work.isStory && work.hasLivePhoto -> "日常实况"
+                                    work.isStory -> "日常"
+                                    work.hasLivePhoto -> "实况 ${work.imageCount}P"
+                                    work.isNote -> "图文 ${work.imageCount}P"
+                                    work.durationSec > 0 -> FormatOptions.formatDuration(work.durationSec)
+                                    else -> "视频"
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(4.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color.Black.copy(alpha = 0.68f))
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                ) {
+                                    Text(badge, color = Color.White, fontSize = 9.5.sp)
+                                }
+                            }
+                            Column(modifier = Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(work.title, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                    Text("♥ ${FormatOptions.formatCount(work.diggCount)}", style = MaterialTheme.typography.labelSmall, color = c.mutedForeground)
+                                    Text(
+                                        tr("Detail", "详情"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = c.accent,
+                                        modifier = Modifier.clickable { onInspectWork(work.url) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (row.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+
+            if (profile.hasMore || profile.isLoadingAll) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (profile.isLoadingAll) {
+                        OutlinedButton(shape = RoundedCornerShape(8.dp), onClick = onStopLoadAll, modifier = Modifier.fillMaxWidth()) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(tr("Stop Loading (${profile.works.size})", "停止加载（已加载 ${profile.works.size}）"))
+                        }
+                    } else {
+                        OutlinedButton(enabled = !profile.isLoadingMore, shape = RoundedCornerShape(8.dp), onClick = onLoadMore, modifier = Modifier.weight(1f)) {
+                            Text(if (profile.isLoadingMore) tr("Loading…", "加载中…") else tr("Load More", "加载更多"))
+                        }
+                        Button(enabled = !profile.isLoadingMore, shape = RoundedCornerShape(8.dp), onClick = onLoadAll, modifier = Modifier.weight(1f)) {
+                            Text(tr("Load All", "加载全部"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ParsedResultCard(
     info: ParsedMedia,
     options: List<QualityOption>,
     mode: DownloadMode,
     onSelectQuality: (QualityOption) -> Unit,
     onEnqueuePlaylist: (List<PlaylistEntryItem>) -> Unit,
-    onOpenExistingAsset: (MediaAsset) -> Unit
+    onOpenExistingAsset: (MediaAsset) -> Unit,
+    onOpenDouyinComments: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val c = PaneloTheme.colors
@@ -1117,9 +1446,29 @@ private fun ParsedResultCard(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     PaneloBadge(info.platform.displayLabel(lang), BadgeTone.ACCENT)
+                    if (info.isStory && info.livePhotoCount > 0) {
+                        PaneloBadge(tr("Story Live", "日常实况"), BadgeTone.WARNING)
+                    } else if (info.isStory && info.isNotePost) {
+                        PaneloBadge(tr("Story Note", "日常图文"), BadgeTone.WARNING)
+                    } else if (info.isStory) {
+                        PaneloBadge(tr("Story", "日常视频"), BadgeTone.WARNING)
+                    } else if (info.livePhotoCount > 0) {
+                        PaneloBadge(tr("Live ${info.livePhotoCount}", "实况 ${info.livePhotoCount}"), BadgeTone.WARNING)
+                    }
                     if (info.durationSec > 0) {
                         PaneloBadge(FormatOptions.formatDuration(info.durationSec), BadgeTone.NEUTRAL)
                     }
+                }
+                if (info.platform == PlatformKind.DOUYIN) {
+                    Text(
+                        text = tr("Collect comments →", "采集评论与表情包 →"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = c.accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable(onClick = onOpenDouyinComments)
+                            .padding(vertical = 2.dp)
+                    )
                 }
                 Text(
                     text = info.title,
@@ -1381,31 +1730,92 @@ private fun ParsedResultCard(
                                     color = Color.White
                                 )
                             }
+                            if (!img.liveVideoUrl.isNullOrBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(4.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(c.accent)
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                ) {
+                                    Text("LIVE", style = MaterialTheme.typography.labelSmall, color = Color.White, fontSize = 9.sp)
+                                }
+                            }
                         }
                     }
                     repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
-            Button(
-                enabled = selectedImages.isNotEmpty(),
-                shape = RoundedCornerShape(8.dp),
-                onClick = {
-                    val chosenUrls = info.images.filter { it.index in selectedImages }.map { it.url }
-                    onSelectQuality(
-                        QualityOption(
-                            id = "picked_images",
-                            label = AppStrings.tr("Selected Images (${chosenUrls.size})", "已选原图 (${chosenUrls.size} 张)"),
-                            subtitle = AppStrings.tr("Save to Pictures/JoelVDL", "保存至相册 Pictures/JoelVDL"),
-                            formatSelector = "direct:images",
-                            isAudioOnly = false,
-                            estimatedBytes = null,
-                            directUrls = chosenUrls,
-                            isImageDownload = true
+            val pickedItems = info.images.filter { it.index in selectedImages }
+            val pickedLiveCount = pickedItems.count { !it.liveVideoUrl.isNullOrBlank() }
+            if (pickedLiveCount > 0) {
+                Button(
+                    enabled = pickedItems.isNotEmpty(),
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = {
+                        onSelectQuality(
+                            QualityOption(
+                                id = "picked_live_bundle",
+                                label = AppStrings.tr(
+                                    "Live Bundle (${pickedItems.size}P + ${pickedLiveCount} Live)",
+                                    "实况双轨（${pickedItems.size} 原图 + ${pickedLiveCount} 动图）"
+                                ),
+                                subtitle = AppStrings.tr("Static images + _live.mp4 clips", "静态无水印原图 + 对应动态小视频"),
+                                formatSelector = "direct:live_bundle",
+                                isAudioOnly = false,
+                                estimatedBytes = null,
+                                directUrls = FormatOptions.buildLiveBundleUrls(pickedItems),
+                                isImageDownload = false
+                            )
                         )
-                    )
-                },
-                modifier = Modifier.fillMaxWidth().height(42.dp)
-            ) { Text(tr("Download ${selectedImages.size} Original Images", "下载已选 ${selectedImages.size} 张无水印原图")) }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                ) {
+                    Text(tr("Download Live Photos (${pickedItems.size}P + $pickedLiveCount Live)", "下载已选实况（${pickedItems.size} 图 + $pickedLiveCount 动图）"))
+                }
+                OutlinedButton(
+                    enabled = pickedItems.isNotEmpty(),
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = {
+                        val chosenUrls = pickedItems.map { it.url }
+                        onSelectQuality(
+                            QualityOption(
+                                id = "picked_images",
+                                label = AppStrings.tr("Selected Images (${chosenUrls.size})", "已选原图 (${chosenUrls.size} 张)"),
+                                subtitle = AppStrings.tr("Save to Pictures/JoelVDL", "保存至相册 Pictures/JoelVDL"),
+                                formatSelector = "direct:images",
+                                isAudioOnly = false,
+                                estimatedBytes = null,
+                                directUrls = chosenUrls,
+                                isImageDownload = true
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth().height(40.dp)
+                ) { Text(tr("Static Images Only (${pickedItems.size})", "仅下载已选静态原图 (${pickedItems.size} 张)")) }
+            } else {
+                Button(
+                    enabled = selectedImages.isNotEmpty(),
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = {
+                        val chosenUrls = pickedItems.map { it.url }
+                        onSelectQuality(
+                            QualityOption(
+                                id = "picked_images",
+                                label = AppStrings.tr("Selected Images (${chosenUrls.size})", "已选原图 (${chosenUrls.size} 张)"),
+                                subtitle = AppStrings.tr("Save to Pictures/JoelVDL", "保存至相册 Pictures/JoelVDL"),
+                                formatSelector = "direct:images",
+                                isAudioOnly = false,
+                                estimatedBytes = null,
+                                directUrls = chosenUrls,
+                                isImageDownload = true
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                ) { Text(tr("Download ${selectedImages.size} Original Images", "下载已选 ${selectedImages.size} 张无水印原图")) }
+            }
         }
     }
 }

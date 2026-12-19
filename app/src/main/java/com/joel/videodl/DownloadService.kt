@@ -158,6 +158,22 @@ class DownloadService : Service() {
                 val resolvedReferer = referer ?: defaultRefererFor(url)
                 val cookieHeader = CookieStore.cookieHeaderFor(this, url)
 
+                // Dual Live Photo bundle: static high-res images + matching _live.mp4 clips
+                if (directUrls.isNotEmpty() && formatSelector == "direct:live_bundle") {
+                    runLivePhotoBundle(
+                        taskId = taskId,
+                        sourceUrl = url,
+                        title = title,
+                        workDir = workDir,
+                        taggedUrls = directUrls,
+                        referer = resolvedReferer,
+                        userAgent = userAgent,
+                        cookieHeader = cookieHeader,
+                        platformLabel = platformLabel
+                    )
+                    return
+                }
+
                 // Direct HTTP multi-file or single-file fast path (X MP4, X :orig photos, Douyin images, covers)
                 if (directUrls.isNotEmpty() && formatSelector.startsWith("direct:")) {
                     val hasManifest = directUrls.any { FormatOptions.isManifestUrl(it) }
@@ -242,22 +258,58 @@ class DownloadService : Service() {
                         it.copy(status = TaskStatus.DOWNLOADING, statusDetail = AppStrings.tr("Resolving Douyin stream...", "正在解析抖音无水印地址..."))
                     }
                     try {
-                        val r = DouyinExtractor.extract(url)
+                        val r = DouyinExtractor.extract(url, cookieHeader)
                         if (r.isImagePost && r.images.isNotEmpty() && !isAudioOnly) {
-                            runDirectBatch(
-                                taskId = taskId,
-                                sourceUrl = url,
-                                title = r.title,
-                                workDir = workDir,
-                                urls = r.images.map { it.imageUrl },
-                                isAudioOnly = false,
-                                isImageDownload = true,
-                                referer = DouyinExtractor.REFERER,
-                                userAgent = DouyinExtractor.IPHONE_UA,
-                                cookieHeader = null,
-                                platformLabel = platformLabel
-                            )
+                            if (r.images.any { !it.liveVideoUrl.isNullOrBlank() }) {
+                                runLivePhotoBundle(
+                                    taskId = taskId,
+                                    sourceUrl = url,
+                                    title = r.title,
+                                    workDir = workDir,
+                                    taggedUrls = FormatOptions.buildLiveBundleFromDouyin(r.images),
+                                    referer = DouyinExtractor.REFERER,
+                                    userAgent = DouyinExtractor.DESKTOP_UA,
+                                    cookieHeader = cookieHeader,
+                                    platformLabel = platformLabel
+                                )
+                            } else {
+                                runDirectBatch(
+                                    taskId = taskId,
+                                    sourceUrl = url,
+                                    title = r.title,
+                                    workDir = workDir,
+                                    urls = r.images.map { it.imageUrl },
+                                    isAudioOnly = false,
+                                    isImageDownload = true,
+                                    referer = DouyinExtractor.REFERER,
+                                    userAgent = DouyinExtractor.DESKTOP_UA,
+                                    cookieHeader = cookieHeader,
+                                    platformLabel = platformLabel
+                                )
+                            }
                             return
+                        }
+                        if (!r.bestDirectVideoUrl.isNullOrBlank() && !isAudioOnly && ratio == "1080p") {
+                            val directRes = runCatching {
+                                runDirectBatch(
+                                    taskId = taskId,
+                                    sourceUrl = url,
+                                    title = r.title,
+                                    workDir = workDir,
+                                    urls = listOf(r.bestDirectVideoUrl),
+                                    isAudioOnly = false,
+                                    isImageDownload = false,
+                                    referer = DouyinExtractor.REFERER,
+                                    userAgent = DouyinExtractor.IPHONE_UA,
+                                    cookieHeader = cookieHeader,
+                                    platformLabel = platformLabel
+                                )
+                            }
+                            if (directRes.isSuccess) return
+                            val err = directRes.exceptionOrNull()
+                            if (err is CancellationException || err is YoutubeDL.CanceledException) throw err
+                            workDir.deleteRecursively()
+                            workDir.mkdirs()
                         }
                         targetUrl = DouyinExtractor.buildPlayUrl(r, ratio)
                         effectiveSelector = "b/bv*+ba/best"
@@ -639,6 +691,179 @@ class DownloadService : Service() {
             mp4s.firstOrNull { it.height in 1..targetHeight }?.let { return it.url }
         }
         return mp4s.first().url
+    }
+
+    private suspend fun runLivePhotoBundle(
+        taskId: String,
+        sourceUrl: String,
+        title: String,
+        workDir: File,
+        taggedUrls: List<String>,
+        referer: String?,
+        userAgent: String?,
+        cookieHeader: String?,
+        platformLabel: String
+    ) {
+        val safeTitle = sanitizeFileName(title)
+        val imageUrls = taggedUrls.filter { it.startsWith("img::") }.map { it.removePrefix("img::") }
+        val videoUrls = taggedUrls.filter { it.startsWith("vid::") }.map { it.removePrefix("vid::") }
+        val total = (imageUrls.size + videoUrls.size).coerceAtLeast(1)
+        val thumbUrl = DownloadRepository.getTask(taskId)?.thumbnailUrl.orEmpty()
+
+        DownloadRepository.updateTask(taskId) {
+            it.copy(
+                status = TaskStatus.DOWNLOADING,
+                executedCommand = "LivePhoto Bundle (${imageUrls.size} imgs + ${videoUrls.size} live)",
+                statusDetail = AppStrings.tr(
+                    "Downloading ${imageUrls.size} images + ${videoUrls.size} live clips...",
+                    "正在下载 ${imageUrls.size} 张原图 + ${videoUrls.size} 段实况视频..."
+                )
+            )
+        }
+
+        var done = 0
+        var totalSize = 0L
+        val exportedImages = mutableListOf<ExportResult>()
+        var lastVideoExport: ExportResult? = null
+
+        imageUrls.forEachIndexed { idx, imgUrl ->
+            if (DownloadRepository.getTask(taskId)?.status == TaskStatus.CANCELED) return
+            val ext = guessExtFromUrl(imgUrl, "jpg")
+            val rawFile = File(workDir, "${safeTitle}_${idx + 1}.$ext")
+            val downloaded = runCatching {
+                downloadUrlWithRetry(
+                    url = imgUrl,
+                    dest = rawFile,
+                    referer = referer,
+                    userAgent = userAgent ?: DouyinExtractor.DESKTOP_UA,
+                    cookieHeader = cookieHeader,
+                    expectMedia = false
+                ) { pct, speed ->
+                    val overall = ((done + pct / 100f) / total.toFloat()) * 100f
+                    DownloadRepository.updateTask(taskId) {
+                        if (it.status == TaskStatus.CANCELED) it
+                        else it.copy(
+                            progress = overall,
+                            statusDetail = AppStrings.tr(
+                                "Image ${idx + 1}/${imageUrls.size} ${speed.orEmpty()}".trim(),
+                                "原图 ${idx + 1}/${imageUrls.size} ${speed.orEmpty()}".trim()
+                            )
+                        )
+                    }
+                }
+            }
+            if (downloaded.isFailure) {
+                downloadUrlWithRetry(
+                    url = imgUrl,
+                    dest = rawFile,
+                    referer = "https://www.iesdouyin.com/",
+                    userAgent = DouyinExtractor.IPHONE_UA,
+                    cookieHeader = cookieHeader,
+                    expectMedia = false
+                ) { _, _ -> }
+            }
+            val finalImg = fixImageExtensionByMagic(rawFile)
+            val exp = exportToPublicStorage(finalImg, usePictures = true, platformLabel = platformLabel)
+            totalSize += finalImg.length()
+            exportedImages += exp
+            done++
+        }
+
+        if (exportedImages.size > 1) {
+            val firstExp = exportedImages.first()
+            MediaLibraryRepository.addGalleryAsset(
+                title = title,
+                platform = platformLabel,
+                mimeType = firstExp.mimeType,
+                uris = exportedImages.map { it.uri },
+                displayName = firstExp.displayName,
+                totalBytes = totalSize,
+                sourceUrl = sourceUrl,
+                thumbnailUrl = thumbUrl
+            )
+        } else if (exportedImages.size == 1) {
+            val exp = exportedImages.first()
+            MediaLibraryRepository.addAsset(
+                title = title,
+                platform = platformLabel,
+                mimeType = exp.mimeType,
+                uri = exp.uri,
+                displayName = exp.displayName,
+                sizeBytes = totalSize,
+                sourceUrl = sourceUrl,
+                thumbnailUrl = thumbUrl
+            )
+        }
+
+        videoUrls.forEachIndexed { idx, vidUrl ->
+            if (DownloadRepository.getTask(taskId)?.status == TaskStatus.CANCELED) return
+            val rawFile = File(workDir, "${safeTitle}_${idx + 1}_live.mp4")
+            downloadUrlWithRetry(
+                url = vidUrl,
+                dest = rawFile,
+                referer = "https://www.iesdouyin.com/",
+                userAgent = DouyinExtractor.IPHONE_UA,
+                cookieHeader = cookieHeader,
+                expectMedia = true
+            ) { pct, speed ->
+                val overall = ((done + pct / 100f) / total.toFloat()) * 100f
+                DownloadRepository.updateTask(taskId) {
+                    if (it.status == TaskStatus.CANCELED) it
+                    else it.copy(
+                        progress = overall,
+                        statusDetail = AppStrings.tr(
+                            "Live clip ${idx + 1}/${videoUrls.size} ${speed.orEmpty()}".trim(),
+                            "实况视频 ${idx + 1}/${videoUrls.size} ${speed.orEmpty()}".trim()
+                        )
+                    )
+                }
+            }
+            val exp = exportToPublicStorage(rawFile, usePictures = false, platformLabel = platformLabel)
+            val fLen = rawFile.length()
+            totalSize += fLen
+            lastVideoExport = exp
+            done++
+            MediaLibraryRepository.addAsset(
+                title = if (videoUrls.size > 1) "$title (Live ${idx + 1})" else "$title (Live)",
+                platform = platformLabel,
+                mimeType = exp.mimeType,
+                uri = exp.uri,
+                displayName = exp.displayName,
+                sizeBytes = fLen,
+                sourceUrl = sourceUrl,
+                thumbnailUrl = thumbUrl
+            )
+        }
+
+        val lastOut = lastVideoExport ?: exportedImages.lastOrNull()
+            ?: throw IllegalStateException(AppStrings.tr("Live Photo bundle produced no files", "实况图集未产出文件"))
+        workDir.deleteRecursively()
+        DownloadRepository.updateTask(taskId) {
+            it.copy(
+                status = TaskStatus.COMPLETED,
+                progress = 100f,
+                etaSeconds = 0L,
+                statusDetail = AppStrings.tr(
+                    "Saved ${exportedImages.size} imgs + ${videoUrls.size} live clips",
+                    "已完成 ${exportedImages.size} 张原图 + ${videoUrls.size} 段实况视频"
+                ),
+                outputUri = lastOut.uri,
+                outputName = lastOut.displayName,
+                mimeType = lastOut.mimeType,
+                sizeBytes = totalSize
+            )
+        }
+        val firstOut = exportedImages.firstOrNull() ?: lastOut
+        notificationManager.notify(
+            completedNotifyId(taskId),
+            buildCompletedNotification(
+                taskId = taskId,
+                title = AppStrings.tr("Completed: $title", "下载完成：$title"),
+                fileName = "${exportedImages.size}P + ${videoUrls.size} Live",
+                outputUri = firstOut.uri,
+                mimeType = firstOut.mimeType
+            )
+        )
     }
 
     private suspend fun runDirectBatch(

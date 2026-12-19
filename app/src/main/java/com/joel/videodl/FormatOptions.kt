@@ -43,7 +43,9 @@ data class ParsedMedia(
     val isNotePost: Boolean = false,
     val dislikeInfo: YoutubeDislikeInfo? = null,
     val sponsorSegmentsCount: Int = 0,
-    val playlistEntries: List<PlaylistEntryItem> = emptyList()
+    val playlistEntries: List<PlaylistEntryItem> = emptyList(),
+    val isStory: Boolean = false,
+    val livePhotoCount: Int = 0
 )
 
 fun VideoInfo.toParsedMedia(
@@ -91,6 +93,24 @@ object FormatOptions {
         return clipped.trim().trimEnd('.').ifEmpty { "joel_media" }
     }
 
+    fun buildLiveBundleUrls(images: List<MediaImageItem>): List<String> = buildList {
+        for (im in images) {
+            add("img::${im.url}")
+            if (!im.liveVideoUrl.isNullOrBlank()) {
+                add("vid::${im.liveVideoUrl}")
+            }
+        }
+    }
+
+    fun buildLiveBundleFromDouyin(images: List<DouyinImageItem>): List<String> = buildList {
+        for (im in images) {
+            add("img::${im.imageUrl}")
+            if (!im.liveVideoUrl.isNullOrBlank()) {
+                add("vid::${im.liveVideoUrl}")
+            }
+        }
+    }
+
     fun buildDouyinMediaAndOptions(
         url: String,
         r: DouyinResult,
@@ -107,6 +127,7 @@ object FormatOptions {
         }
         val hasVideo = !r.videoId.isNullOrBlank() || !r.rawPlayUrl.isNullOrBlank()
         val hasAudio = hasVideo || !r.musicUrl.isNullOrBlank()
+        val liveCount = mediaImages.count { !it.liveVideoUrl.isNullOrBlank() }
         val parsed = ParsedMedia(
             title = r.title,
             uploader = r.author,
@@ -117,7 +138,9 @@ object FormatOptions {
             images = mediaImages,
             hasVideo = hasVideo,
             hasAudio = hasAudio,
-            isNotePost = r.isImagePost
+            isNotePost = r.isImagePost,
+            isStory = r.isStory,
+            livePhotoCount = liveCount
         )
 
         val opts = mutableListOf<QualityOption>()
@@ -125,6 +148,25 @@ object FormatOptions {
             opts.addAll(buildDouyinOptions(audioFormat))
         }
         if (mediaImages.isNotEmpty()) {
+            val liveItems = mediaImages.mapNotNull { it.liveVideoUrl }
+            if (liveItems.isNotEmpty()) {
+                opts += QualityOption(
+                    id = "douyin_live_bundle",
+                    label = AppStrings.tr(
+                        "Full Live Photos (${mediaImages.size} imgs + ${liveItems.size} live)",
+                        "实况完整下载（${mediaImages.size} 张原图 + ${liveItems.size} 段动图）"
+                    ),
+                    subtitle = AppStrings.tr(
+                        "Static high-res + matching _live.mp4",
+                        "静态无水印原图 + 对应动态小视频"
+                    ),
+                    formatSelector = "direct:live_bundle",
+                    isAudioOnly = false,
+                    estimatedBytes = null,
+                    directUrls = buildLiveBundleUrls(mediaImages),
+                    isImageDownload = false
+                )
+            }
             opts += QualityOption(
                 id = "douyin_images",
                 label = AppStrings.tr("Original Images (${mediaImages.size})", "无水印原图 (${mediaImages.size} 张)"),
@@ -135,7 +177,6 @@ object FormatOptions {
                 directUrls = mediaImages.map { it.url },
                 isImageDownload = true
             )
-            val liveItems = mediaImages.mapNotNull { it.liveVideoUrl }
             if (liveItems.isNotEmpty()) {
                 opts += QualityOption(
                     id = "douyin_live",

@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
     private var clipboardHintUrl by mutableStateOf<String?>(null)
     private var lastPromptedClipUrl: String? = null
     private var parseState by mutableStateOf(ParseUiState())
+    private var stopLoadAllFlag = false
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -133,6 +134,19 @@ class MainActivity : ComponentActivity() {
                         }
                         browserLauncher.launch(i)
                     },
+                    onOpenDouyinLogin = { returnUrl ->
+                        val i = Intent(this, BrowserActivity::class.java).apply {
+                            putExtra(BrowserActivity.EXTRA_START_URL, "https://www.douyin.com/")
+                            putExtra(BrowserActivity.EXTRA_DESKTOP_MODE, true)
+                            if (!returnUrl.isNullOrBlank()) {
+                                putExtra(BrowserActivity.EXTRA_RETURN_URL, returnUrl)
+                            }
+                        }
+                        browserLauncher.launch(i)
+                    },
+                    onLoadMoreProfile = { loadAll -> loadMoreProfileWorks(loadAll) },
+                    onStopLoadAllProfile = { stopLoadAllFlag = true },
+                    onEnqueueCreatorWorks = { profile, selected -> enqueueCreatorWorks(profile, selected) },
                     engineState = engineState,
                     parseState = parseState,
                     tasks = tasks,
@@ -439,6 +453,7 @@ class MainActivity : ComponentActivity() {
         }
         urlInput = cleanUrl
         clipboardHintUrl = null
+        stopLoadAllFlag = true
         parseState = ParseUiState(isLoading = true)
 
         val audioFmt = AppSettings.audioFormat.value
@@ -448,6 +463,15 @@ class MainActivity : ComponentActivity() {
             try {
                 when {
                     XExtractor.isXUrl(cleanUrl) -> {
+                        if (XExtractor.isProfileUrl(cleanUrl)) {
+                            val profileUi = withContext(Dispatchers.IO) {
+                                val user = XExtractor.fetchProfile(cleanUrl)
+                                val page = XExtractor.fetchProfileMedia(cleanUrl)
+                                buildXCreatorProfileUi(user, page)
+                            }
+                            parseState = ParseUiState(isLoading = false, profile = profileUi)
+                            return@launch
+                        }
                         val nativeRes = withContext(Dispatchers.IO) {
                             runCatching {
                                 val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
@@ -476,9 +500,47 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     DouyinExtractor.isDouyin(cleanUrl) -> {
+                        val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
+                        val resolved = withContext(Dispatchers.IO) { DouyinExtractor.resolveShortLink(cleanUrl) }
+                        if (DouyinExtractor.isProfileUrl(resolved)) {
+                            val secUid = DouyinExtractor.extractSecUserId(resolved)
+                                ?: throw IllegalStateException("无法识别抖音主页 ID")
+                            val profileUi = withContext(Dispatchers.IO) {
+                                val meta = runCatching { DouyinExtractor.fetchProfileMeta(secUid, cookieHeader) }.getOrNull()
+                                val pageRes = runCatching {
+                                    DouyinExtractor.fetchProfilePostsPage(secUid, 0L, 18, cookieHeader)
+                                }
+                                if (pageRes.isFailure) {
+                                    val errMsg = pageRes.exceptionOrNull()?.message ?: "无法读取该抖音主页作品列表"
+                                    CreatorProfileUi(
+                                        platform = PlatformKind.DOUYIN,
+                                        profileId = secUid,
+                                        name = meta?.nickname?.takeIf { it.isNotBlank() } ?: "抖音创作者",
+                                        subtitle = if (meta != null) "作品 ${meta.awemeCount}" else "主页作品列表",
+                                        avatarUrl = meta?.avatarUrl,
+                                        bio = meta?.signature.orEmpty(),
+                                        followerCount = meta?.followerCount ?: 0L,
+                                        totalCount = meta?.awemeCount ?: 0L,
+                                        works = emptyList(),
+                                        hasMore = false,
+                                        nextCursor = null,
+                                        loadError = errMsg
+                                    )
+                                } else {
+                                    val page = pageRes.getOrThrow()
+                                    buildDouyinCreatorProfileUi(secUid, meta, page)
+                                }
+                            }
+                            parseState = ParseUiState(
+                                isLoading = false,
+                                profile = profileUi,
+                                needsDouyinLogin = profileUi.works.isEmpty() && profileUi.loadError != null
+                            )
+                            return@launch
+                        }
                         val (media, options) = withContext(Dispatchers.IO) {
-                            val result = DouyinExtractor.extract(cleanUrl)
-                            val (m, opts) = FormatOptions.buildDouyinMediaAndOptions(cleanUrl, result, audioFmt)
+                            val result = DouyinExtractor.extract(resolved, cookieHeader)
+                            val (m, opts) = FormatOptions.buildDouyinMediaAndOptions(resolved, result, audioFmt)
                             if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in Douyin post", "该抖音作品未包含可下载的媒体流"))
                             m to opts
                         }
@@ -646,9 +708,199 @@ class MainActivity : ComponentActivity() {
                     ?.lines()
                     ?.lastOrNull { it.isNotBlank() }
                     ?: AppStrings.tr("Unable to parse this link", "无法解析该链接")
-                parseState = ParseUiState(isLoading = false, error = summary)
+                val needDyLogin = DouyinExtractor.isDouyin(cleanUrl) ||
+                    summary.contains("登录抖音") ||
+                    summary.contains("Cookie")
+                parseState = ParseUiState(isLoading = false, error = summary, needsDouyinLogin = needDyLogin)
             }
         }
+    }
+
+    private fun buildDouyinCreatorProfileUi(
+        secUid: String,
+        meta: DouyinProfileMeta?,
+        page: DouyinProfilePage
+    ): CreatorProfileUi {
+        val works = page.works.map { w ->
+            CreatorWorkCard(
+                id = w.awemeId,
+                url = w.url,
+                title = w.title,
+                coverUrl = w.coverUrl,
+                durationSec = w.durationSec,
+                diggCount = w.diggCount,
+                isNote = w.isNote,
+                isStory = w.isStory,
+                hasLivePhoto = w.hasLivePhoto,
+                imageCount = w.imageCount,
+                referer = DouyinExtractor.REFERER
+            )
+        }
+        val name = meta?.nickname?.takeIf { it.isNotBlank() }
+            ?: page.works.firstOrNull()?.author?.takeIf { it.isNotBlank() }
+            ?: "抖音创作者"
+        return CreatorProfileUi(
+            platform = PlatformKind.DOUYIN,
+            profileId = secUid,
+            name = name,
+            subtitle = if (meta != null && meta.awemeCount > 0L) "共 ${meta.awemeCount} 个作品" else "已加载 ${works.size} 个作品",
+            avatarUrl = meta?.avatarUrl,
+            bio = meta?.signature.orEmpty(),
+            followerCount = meta?.followerCount ?: 0L,
+            totalCount = meta?.awemeCount ?: works.size.toLong(),
+            works = works,
+            hasMore = page.hasMore,
+            nextCursor = if (page.hasMore) page.maxCursor.toString() else null
+        )
+    }
+
+    private fun buildXCreatorProfileUi(
+        user: XUserSummary,
+        page: XSearchResult
+    ): CreatorProfileUi {
+        val works = page.posts.mapNotNull { post ->
+            val firstMedia = post.media.firstOrNull() ?: return@mapNotNull null
+            val videos = post.media.filter { it.kind == "video" || it.kind == "gif" }
+            val photos = post.media.filter { it.kind == "photo" }
+            val opt = if (videos.isNotEmpty()) {
+                QualityOption("x_prof_v", "MP4", "", "direct:video", false, null, listOf(videos.first().url), false)
+            } else {
+                QualityOption("x_prof_p", "Orig (${photos.size})", "", "direct:images", false, null, photos.map { it.url }, true)
+            }
+            CreatorWorkCard(
+                id = post.id,
+                url = post.url,
+                title = post.text.lines().firstOrNull { it.isNotBlank() }?.take(60) ?: "@${user.handle}",
+                coverUrl = firstMedia.thumbnailUrl ?: firstMedia.url,
+                durationSec = firstMedia.durationSec,
+                diggCount = post.likes,
+                isNote = videos.isEmpty(),
+                isStory = false,
+                hasLivePhoto = false,
+                imageCount = photos.size,
+                mediaOption = opt,
+                referer = "https://x.com/"
+            )
+        }
+        return CreatorProfileUi(
+            platform = PlatformKind.X,
+            profileId = user.handle,
+            name = user.name.ifBlank { "@${user.handle}" },
+            subtitle = "@${user.handle}",
+            avatarUrl = user.avatarUrl,
+            bio = user.bio,
+            followerCount = user.followers,
+            totalCount = user.mediaCount,
+            works = works,
+            hasMore = !page.cursor.isNullOrBlank(),
+            nextCursor = page.cursor
+        )
+    }
+
+    private fun loadMoreProfileWorks(loadAll: Boolean) {
+        val current = parseState.profile ?: return
+        if (!current.hasMore || current.isLoadingMore || current.isLoadingAll) return
+        stopLoadAllFlag = false
+        parseState = parseState.copy(
+            profile = current.copy(
+                isLoadingMore = !loadAll,
+                isLoadingAll = loadAll,
+                loadError = null
+            )
+        )
+        lifecycleScope.launch {
+            var prof = current
+            var pagesFetched = 0
+            val maxPages = if (loadAll) 20 else 1
+            while (pagesFetched < maxPages && prof.hasMore && !stopLoadAllFlag) {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (prof.platform == PlatformKind.DOUYIN) {
+                            val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, "https://www.douyin.com/")
+                            val cursor = prof.nextCursor?.toLongOrNull() ?: 0L
+                            val page = DouyinExtractor.fetchProfilePostsPage(prof.profileId, cursor, 18, cookieHeader)
+                            val newCards = page.works.map { w ->
+                                CreatorWorkCard(
+                                    id = w.awemeId,
+                                    url = w.url,
+                                    title = w.title,
+                                    coverUrl = w.coverUrl,
+                                    durationSec = w.durationSec,
+                                    diggCount = w.diggCount,
+                                    isNote = w.isNote,
+                                    isStory = w.isStory,
+                                    hasLivePhoto = w.hasLivePhoto,
+                                    imageCount = w.imageCount,
+                                    referer = DouyinExtractor.REFERER
+                                )
+                            }
+                            Triple(newCards, page.hasMore, if (page.hasMore) page.maxCursor.toString() else null)
+                        } else {
+                            val page = XExtractor.fetchProfileMedia(prof.profileId, prof.nextCursor)
+                            val user = XUserSummary(prof.profileId, prof.name, prof.avatarUrl, prof.bio, prof.followerCount, 0, 0, prof.totalCount, false)
+                            val mapped = buildXCreatorProfileUi(user, page)
+                            Triple(mapped.works, mapped.hasMore, mapped.nextCursor)
+                        }
+                    }
+                }
+                if (res.isFailure) {
+                    prof = prof.copy(
+                        isLoadingMore = false,
+                        isLoadingAll = false,
+                        loadError = res.exceptionOrNull()?.message
+                    )
+                    parseState = parseState.copy(profile = prof)
+                    return@launch
+                }
+                val (added, hasMore, nextCursor) = res.getOrThrow()
+                val existingIds = prof.works.map { it.id }.toHashSet()
+                val merged = prof.works + added.filter { it.id !in existingIds }
+                prof = prof.copy(
+                    works = merged,
+                    hasMore = hasMore && added.isNotEmpty() && merged.size < 360,
+                    nextCursor = nextCursor
+                )
+                parseState = parseState.copy(profile = prof.copy(isLoadingMore = !loadAll, isLoadingAll = loadAll))
+                pagesFetched++
+                if (loadAll && prof.hasMore && !stopLoadAllFlag) {
+                    kotlinx.coroutines.delay(350L)
+                }
+            }
+            parseState = parseState.copy(profile = prof.copy(isLoadingMore = false, isLoadingAll = false))
+        }
+    }
+
+    private fun enqueueCreatorWorks(profile: CreatorProfileUi, selected: List<CreatorWorkCard>) {
+        if (selected.isEmpty()) return
+        val audioFmt = AppSettings.audioFormat.value
+        selected.forEach { work ->
+            val opt = if (work.mediaOption != null) {
+                work.mediaOption
+            } else if (profile.platform == PlatformKind.DOUYIN) {
+                val cached = DouyinExtractor.getCached(work.id)
+                if (cached != null) {
+                    FormatOptions.buildDouyinMediaAndOptions(work.url, cached, audioFmt).second.firstOrNull()
+                        ?: QualityOption("dy_auto", "最佳无水印", "", "douyin:1080p", false, null)
+                } else {
+                    QualityOption("dy_auto", "最佳无水印", "", "douyin:1080p", false, null)
+                }
+            } else {
+                AppSettings.quickQualityOption()
+            }
+            DownloadService.startDownload(
+                context = this,
+                url = work.url,
+                title = work.title,
+                option = opt,
+                referer = work.referer ?: if (profile.platform == PlatformKind.DOUYIN) DouyinExtractor.REFERER else "https://x.com/",
+                thumbnailUrl = work.coverUrl
+            )
+        }
+        Toast.makeText(
+            this,
+            AppStrings.tr("Queued ${selected.size} works", "已一键加入 ${selected.size} 个作品下载"),
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private suspend fun tryParseWithYtDlp(

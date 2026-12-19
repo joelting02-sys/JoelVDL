@@ -98,6 +98,27 @@ object CookieStore {
         }
     }
 
+    fun cookieValueIgnoreCase(cookieHeader: String?, name: String): String? {
+        if (cookieHeader.isNullOrBlank()) return null
+        return cookieHeader.split(';').firstNotNullOfOrNull { part ->
+            val idx = part.indexOf('=')
+            if (idx <= 0) null
+            else {
+                val k = part.substring(0, idx).trim()
+                if (k.equals(name, ignoreCase = true)) {
+                    part.substring(idx + 1).trim().takeIf { it.isNotEmpty() }
+                } else null
+            }
+        }
+    }
+
+    fun hasDouyinLogin(cookieHeader: String?): Boolean {
+        if (cookieHeader.isNullOrBlank()) return false
+        return listOf("sessionid", "sessionid_ss", "uid_tt", "sid_tt", "sid_guard").any { key ->
+            cookieValue(cookieHeader, key) != null
+        }
+    }
+
     fun listSessions(context: Context): List<SiteCookieSession> {
         val dir = cookiesDir(context)
         val files = dir.listFiles { f -> f.isFile && f.extension == "txt" } ?: return emptyList()
@@ -136,6 +157,17 @@ object CookieStore {
                 if (existingSession != null && !merged.containsKey("web_session")) return
                 merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
             }
+            "douyin.com" -> {
+                val merged = mergeWebViewCookies(
+                    cm,
+                    listOf("https://www.iesdouyin.com", "https://www.douyin.com", url)
+                )
+                if (merged.isEmpty()) return
+                val newHeader = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                val existingHeader = cookieHeaderFor(context, "douyin.com")
+                if (hasDouyinLogin(existingHeader) && !hasDouyinLogin(newHeader)) return
+                newHeader
+            }
             else -> cm.getCookie(url)
         }
         saveRawCookie(context, url, rawCookie)
@@ -171,6 +203,7 @@ object CookieStore {
         val targetDomains = when (domain) {
             "x.com" -> listOf("x.com", "twitter.com")
             "xiaohongshu.com" -> listOf("xiaohongshu.com", "rednote.com")
+            "douyin.com" -> listOf("douyin.com", "iesdouyin.com")
             else -> listOf(domain)
         }
         trimmedInput.split(";").forEach { pair ->
@@ -209,8 +242,12 @@ object CookieStore {
 
         val out = mutableListOf("# Netscape HTTP Cookie File")
         out.addAll(validLines)
-        if (domain == "x.com" || domain == "xiaohongshu.com") {
-            val (primary, mirror) = if (domain == "x.com") "x.com" to "twitter.com" else "xiaohongshu.com" to "rednote.com"
+        if (domain == "x.com" || domain == "xiaohongshu.com" || domain == "douyin.com") {
+            val (primary, mirror) = when (domain) {
+                "x.com" -> "x.com" to "twitter.com"
+                "xiaohongshu.com" -> "xiaohongshu.com" to "rednote.com"
+                else -> "douyin.com" to "iesdouyin.com"
+            }
             for (line in validLines) {
                 val cols = line.split('\t').toMutableList()
                 val prefix = if (cols[0].startsWith("#HttpOnly_")) "#HttpOnly_" else ""

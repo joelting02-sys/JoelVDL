@@ -171,6 +171,23 @@ object XExtractor {
         return statusRegex.find(trimmed)?.groupValues?.getOrNull(1)
     }
 
+    fun isProfileUrl(url: String): Boolean {
+        if (!isXUrl(url)) return false
+        if (extractStatusId(url) != null) return false
+        val uri = try {
+            URI(url.trim())
+        } catch (_: Exception) {
+            return false
+        }
+        val firstSeg = uri.path.orEmpty().trim('/').split('/').firstOrNull()?.removePrefix("@").orEmpty()
+        val reserved = setOf(
+            "i", "home", "explore", "search", "hashtag", "intent",
+            "notifications", "messages", "settings", "compose", "login", "signup"
+        )
+        return firstSeg.isNotEmpty() && firstSeg.lowercase() !in reserved &&
+            firstSeg.matches(Regex("""[A-Za-z0-9_]{1,30}"""))
+    }
+
     fun extractHandle(input: String): String? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null

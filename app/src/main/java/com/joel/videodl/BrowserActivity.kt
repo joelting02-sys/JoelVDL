@@ -143,6 +143,8 @@ class BrowserActivity : ComponentActivity() {
         val initialUrl = intent.getStringExtra(EXTRA_START_URL)
             ?.takeIf { it.isNotBlank() }
             ?: "https://x.com"
+        val returnUrl = intent.getStringExtra(EXTRA_RETURN_URL)?.takeIf { it.isNotBlank() }
+        desktopMode = intent.getBooleanExtra(EXTRA_DESKTOP_MODE, false)
         currentPageUrl = initialUrl
         lastMainUrl = initialUrl
 
@@ -160,7 +162,7 @@ class BrowserActivity : ComponentActivity() {
                 controller.isAppearanceLightNavigationBars = !isDark
             }
             PaneloTheme(themeMode = themeMode) {
-                BrowserScreen(initialUrl = initialUrl)
+                BrowserScreen(initialUrl = initialUrl, returnUrl = returnUrl)
             }
         }
     }
@@ -378,7 +380,7 @@ class BrowserActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @SuppressLint("SetJavaScriptEnabled")
     @Composable
-    private fun BrowserScreen(initialUrl: String) {
+    private fun BrowserScreen(initialUrl: String, returnUrl: String?) {
         val c = PaneloTheme.colors
         var addressText by remember { mutableStateOf(initialUrl) }
         var showSheet by remember { mutableStateOf(false) }
@@ -534,7 +536,7 @@ class BrowserActivity : ComponentActivity() {
                                     runCatching { CookieManager.getInstance().flush() }
                                     val target = webViewRef?.url ?: currentPageUrl
                                     CookieStore.exportFromWebView(this@BrowserActivity, target)
-                                    setResult(RESULT_OK, Intent().putExtra(EXTRA_PARSE_URL, target))
+                                    setResult(RESULT_OK, Intent().putExtra(EXTRA_PARSE_URL, returnUrl ?: target))
                                     finish()
                                 },
                                 modifier = Modifier.weight(1f).height(40.dp)
@@ -808,6 +810,8 @@ class BrowserActivity : ComponentActivity() {
     companion object {
         const val EXTRA_START_URL = "start_url"
         const val EXTRA_PARSE_URL = "parse_url"
+        const val EXTRA_DESKTOP_MODE = "desktop_mode"
+        const val EXTRA_RETURN_URL = "return_url"
 
         const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

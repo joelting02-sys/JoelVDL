@@ -44,12 +44,14 @@ import androidx.compose.material.icons.outlined.PersonSearch
 import androidx.compose.material.icons.outlined.PhotoSizeSelectLarge
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.PlaylistAdd
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.TrendingUp
+import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,6 +70,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,13 +79,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import com.joel.videodl.AppSettings
 import com.joel.videodl.AppStrings
+import com.joel.videodl.CookieStore
+import com.joel.videodl.DouyinCommentsExtractor
+import com.joel.videodl.DouyinCommentsResult
+import com.joel.videodl.DouyinExtractor
+import com.joel.videodl.DouyinProfileMeta
+import com.joel.videodl.DouyinProfileWork
 import com.joel.videodl.DownloadService
 import com.joel.videodl.DuplicateGroup
 import com.joel.videodl.FormatOptions
@@ -114,7 +129,7 @@ import java.util.Locale
 
 private enum class ToolCategory(val en: String, val zh: String) {
     ALL("All", "全部"),
-    X_SOCIAL("X / Social", "X / 社交"),
+    X_SOCIAL("Douyin / X", "抖音 / X"),
     YT_BATCH("YouTube / Batch", "YouTube / 批量"),
     MEDIA_STUDIO("Media Studio", "音视频工坊"),
     DOC_FILE("PDF / Image / File", "PDF / 图片 / 文件");
@@ -131,6 +146,8 @@ private enum class ToolId(
     val icon: ImageVector,
     val keywords: String
 ) {
+    DOUYIN_PROFILE("Douyin Profile Batch", "抖音主页全量下载", "List creator works & batch download", "解析主页全部作品并一键勾选下载", ToolCategory.X_SOCIAL, Icons.Outlined.VideoLibrary, "douyin profile 主页 批量 抖音 作品"),
+    DOUYIN_COMMENTS("Douyin Comments", "抖音评论与表情包", "Fetch replies & tap-save stickers", "采评论二级回复、点下表情包图片", ToolCategory.X_SOCIAL, Icons.Outlined.Forum, "douyin comment reply sticker 评论 表情包 抖音"),
     X_THREAD("Thread Unroller", "长推展开", "Expand full X thread & export MD/HTML", "还原整条 Thread 并导出 MD/HTML", ToolCategory.X_SOCIAL, Icons.Outlined.Forum, "x twitter thread 长推"),
     X_CARD("Post to PNG Card", "帖子转 PNG 卡片", "Render clean shareable PNG card", "生成高质感无水印分享图", ToolCategory.X_SOCIAL, Icons.Outlined.Image, "x twitter card png 截图"),
     X_PROFILE("X Profile & Media", "X 主页透视与拉取", "Analyze profile & batch grab media", "分析互动率并批量下主页媒体", ToolCategory.X_SOCIAL, Icons.Outlined.PersonSearch, "x twitter profile media 主页"),
@@ -160,20 +177,26 @@ private enum class ToolId(
 fun ToolsHubTab(
     initialToolKey: String? = null,
     initialMediaUri: Uri? = null,
+    initialUrl: String? = null,
     onConsumeInitialTool: () -> Unit = {},
+    onOpenDouyinLogin: (String?) -> Unit = {},
     onParseUrl: (String) -> Unit,
     onSwitchToQueue: () -> Unit
 ) {
     val c = PaneloTheme.colors
     val lang = LocalAppLanguage.current
+    val pinnedKeys by AppSettings.pinnedTools.collectAsState()
+    var pinnedExpanded by remember { mutableStateOf(true) }
     var query by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf(ToolCategory.ALL) }
     var activeTool by remember { mutableStateOf<ToolId?>(null) }
     var prefillMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var prefillUrl by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(initialToolKey, initialMediaUri) {
+    LaunchedEffect(initialToolKey, initialMediaUri, initialUrl) {
         if (!initialToolKey.isNullOrBlank()) {
             prefillMediaUri = initialMediaUri
+            prefillUrl = initialUrl
             ToolId.entries.firstOrNull { it.name == initialToolKey }?.let { activeTool = it }
             onConsumeInitialTool()
         }
@@ -202,7 +225,7 @@ fun ToolsHubTab(
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text(tr("Search 16 tools (X, subtitles, trim, PDF, SHA256)...", "搜索 16 项工具（如 X、字幕、剪切、PDF、SHA256）")) },
+            placeholder = { Text(tr("Search 18 tools (Douyin, X, trim, PDF, SHA256)...", "搜索 18 项工具（如 抖音主页、评论、X、字幕、剪切、PDF）")) },
             leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
             singleLine = true,
             shape = RoundedCornerShape(8.dp),
@@ -228,6 +251,58 @@ fun ToolsHubTab(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            val pinnedTools = remember(pinnedKeys) {
+                ToolId.entries.filter { it.name in pinnedKeys }
+            }
+            if (pinnedTools.isNotEmpty() && query.isBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { pinnedExpanded = !pinnedExpanded }
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        tr("Pinned (${pinnedTools.size})", "置顶工具 (${pinnedTools.size})"),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = c.mutedForeground
+                    )
+                    Text(
+                        if (pinnedExpanded) tr("Hide", "收起") else tr("Show", "展开"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = c.accent
+                    )
+                }
+                if (pinnedExpanded) {
+                    pinnedTools.chunked(2).forEach { pair ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEach { tool ->
+                                PaneloCard(
+                                    onClick = { activeTool = tool },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(10.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Icon(tool.icon, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                                        Text(tool.title(lang), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Icon(
+                                            Icons.Outlined.PushPin,
+                                            contentDescription = tr("Unpin", "取消置顶"),
+                                            tint = c.accent,
+                                            modifier = Modifier.size(15.dp).clickable { AppSettings.togglePinnedTool(tool.name) }
+                                        )
+                                    }
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+                PaneloHairline()
+            }
+
             val rows = filteredTools.chunked(2)
             rows.forEach { pair ->
                 Row(
@@ -235,24 +310,39 @@ fun ToolsHubTab(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     pair.forEach { tool ->
+                        val isPinned = tool.name in pinnedKeys
                         PaneloCard(
                             onClick = { activeTool = tool },
                             modifier = Modifier.weight(1f),
                             contentPadding = PaddingValues(12.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(c.muted)
-                                    .border(1.dp, c.border, RoundedCornerShape(8.dp)),
-                                contentAlignment = Alignment.Center
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(c.muted)
+                                        .border(1.dp, c.border, RoundedCornerShape(8.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = tool.icon,
+                                        contentDescription = null,
+                                        tint = c.foreground,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
                                 Icon(
-                                    imageVector = tool.icon,
-                                    contentDescription = null,
-                                    tint = c.foreground,
-                                    modifier = Modifier.size(17.dp)
+                                    Icons.Outlined.PushPin,
+                                    contentDescription = if (isPinned) tr("Unpin", "取消置顶") else tr("Pin", "置顶"),
+                                    tint = if (isPinned) c.accent else c.mutedForeground.copy(alpha = 0.55f),
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable { AppSettings.togglePinnedTool(tool.name) }
                                 )
                             }
                             Text(
@@ -297,6 +387,28 @@ fun ToolsHubTab(
                     .verticalScroll(rememberScrollState())
             ) {
                 when (tool) {
+                    ToolId.DOUYIN_PROFILE -> DouyinProfileSheetContent(
+                        initialUrl = prefillUrl,
+                        onOpenDouyinLogin = { retUrl ->
+                            activeTool = null
+                            onOpenDouyinLogin(retUrl)
+                        },
+                        onSwitchToQueue = {
+                            activeTool = null
+                            onSwitchToQueue()
+                        },
+                        onOpenInHome = { url ->
+                            activeTool = null
+                            onParseUrl(url)
+                        }
+                    )
+                    ToolId.DOUYIN_COMMENTS -> DouyinCommentsSheetContent(
+                        initialUrl = prefillUrl,
+                        onOpenDouyinLogin = { retUrl ->
+                            activeTool = null
+                            onOpenDouyinLogin(retUrl)
+                        }
+                    )
                     ToolId.X_THREAD -> XThreadSheetContent()
                     ToolId.X_CARD -> XCardSheetContent()
                     ToolId.X_PROFILE -> XProfileSheetContent(onSwitchToQueue = {
@@ -1573,6 +1685,428 @@ private fun HashAndDupesSheetContent() {
                 Text(tr("${grp.files.size} duplicates · ${FormatOptions.formatBytes(grp.sizeBytes)}", "${grp.files.size} 个重复文件 · ${FormatOptions.formatBytes(grp.sizeBytes)}"), style = MaterialTheme.typography.titleSmall)
                 grp.files.forEach { (name, _) ->
                     Text("· $name", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DouyinProfileSheetContent(
+    initialUrl: String?,
+    onOpenDouyinLogin: (String?) -> Unit,
+    onSwitchToQueue: () -> Unit,
+    onOpenInHome: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val c = PaneloTheme.colors
+    var input by remember { mutableStateOf(initialUrl.orEmpty()) }
+    var busy by remember { mutableStateOf(false) }
+    var loadingAll by remember { mutableStateOf(false) }
+    var stopAll by remember { mutableStateOf(false) }
+    var meta by remember { mutableStateOf<DouyinProfileMeta?>(null) }
+    var secUid by remember { mutableStateOf<String?>(null) }
+    var works by remember { mutableStateOf<List<DouyinProfileWork>>(emptyList()) }
+    val selectedIds = remember { mutableStateListOf<String>() }
+    var hasMore by remember { mutableStateOf(false) }
+    var nextCursor by remember { mutableStateOf(0L) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun loadPage(uid: String, cursor: Long, append: Boolean, autoAll: Boolean) {
+        scope.launch {
+            if (autoAll) {
+                loadingAll = true
+                stopAll = false
+            } else {
+                busy = true
+            }
+            error = null
+            var cur = cursor
+            var more = true
+            var pages = 0
+            val maxPages = if (autoAll) 20 else 1
+            val cookie = CookieStore.cookieHeaderFor(ctx, "https://www.douyin.com/")
+            while (pages < maxPages && more && !stopAll) {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching { DouyinExtractor.fetchProfilePostsPage(uid, cur, 18, cookie) }
+                }
+                if (res.isFailure) {
+                    error = res.exceptionOrNull()?.message
+                    break
+                }
+                val page = res.getOrThrow()
+                val base = if (append || pages > 0) works else emptyList()
+                val seen = base.map { it.awemeId }.toHashSet()
+                val added = page.works.filter { it.awemeId !in seen }
+                works = base + added
+                if (!append && pages == 0) {
+                    selectedIds.clear()
+                    selectedIds.addAll(works.map { it.awemeId })
+                } else {
+                    added.forEach { if (it.awemeId !in selectedIds) selectedIds.add(it.awemeId) }
+                }
+                more = page.hasMore && added.isNotEmpty() && works.size < 360
+                cur = page.maxCursor
+                hasMore = more
+                nextCursor = cur
+                pages++
+                if (autoAll && more && !stopAll) kotlinx.coroutines.delay(350L)
+            }
+            busy = false
+            loadingAll = false
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SheetHeader(
+            tr("Douyin Profile Batch Download", "抖音主页全量作品下载"),
+            tr("Paste a creator profile share copy or URL to view all works and queue them in one tap", "粘贴抖音主页分享文案或链接，浏览全部作品并一键勾选批量下载")
+        )
+        OutlinedTextField(
+            value = input,
+            onValueChange = { raw ->
+                input = LinkExtractor.extractFirstUrl(raw) ?: raw
+            },
+            label = { Text(tr("Profile URL or share copy", "主页链接 / 分享文案")) },
+            singleLine = true,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                enabled = !busy && !loadingAll && input.isNotBlank(),
+                shape = RoundedCornerShape(8.dp),
+                onClick = {
+                    val clean = LinkExtractor.extractFirstUrl(input) ?: input.trim()
+                    scope.launch {
+                        busy = true
+                        error = null
+                        val cookie = CookieStore.cookieHeaderFor(ctx, "https://www.douyin.com/")
+                        val uidRes = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val resolved = DouyinExtractor.resolveShortLink(clean)
+                                val id = DouyinExtractor.extractSecUserId(resolved)
+                                    ?: throw IllegalStateException("未识别出抖音主页 sec_user_id")
+                                val m = runCatching { DouyinExtractor.fetchProfileMeta(id, cookie) }.getOrNull()
+                                id to m
+                            }
+                        }
+                        if (uidRes.isFailure) {
+                            error = uidRes.exceptionOrNull()?.message
+                            busy = false
+                            return@launch
+                        }
+                        val (id, m) = uidRes.getOrThrow()
+                        secUid = id
+                        meta = m
+                        loadPage(id, 0L, append = false, autoAll = false)
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text(if (busy) tr("Loading…", "解析中…") else tr("Load Profile", "解析主页")) }
+            OutlinedButton(
+                enabled = input.isNotBlank(),
+                shape = RoundedCornerShape(8.dp),
+                onClick = { onOpenInHome(LinkExtractor.extractFirstUrl(input) ?: input.trim()) }
+            ) { Text(tr("Open Home", "首页打开")) }
+        }
+        error?.let { msg ->
+            PaneloCard(backgroundColor = c.destructiveBg, borderColor = c.destructiveBorder, contentPadding = PaddingValues(10.dp)) {
+                Text(msg, color = c.destructiveFg, style = MaterialTheme.typography.bodySmall)
+                Button(
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = { onOpenDouyinLogin(LinkExtractor.extractFirstUrl(input) ?: input.trim()) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(tr("Login Douyin", "登录抖音同步 Cookie")) }
+            }
+        }
+        meta?.let { m ->
+            Text("${m.nickname} · 作品 ${m.awemeCount} · 粉丝 ${FormatOptions.formatCount(m.followerCount)}", style = MaterialTheme.typography.labelLarge)
+        }
+        if (works.isNotEmpty()) {
+            val chosen = works.filter { it.awemeId in selectedIds }
+            Button(
+                enabled = chosen.isNotEmpty(),
+                shape = RoundedCornerShape(8.dp),
+                onClick = {
+                    val audioFmt = AppSettings.audioFormat.value
+                    chosen.forEach { w ->
+                        val opt = FormatOptions.buildDouyinMediaAndOptions(w.url, w.cachedResult, audioFmt).second.firstOrNull()
+                            ?: QualityOption("dy_auto", "最佳无水印", "", "douyin:1080p", false, null)
+                        DownloadService.startDownload(
+                            ctx, w.url, w.title, opt, referer = DouyinExtractor.REFERER, thumbnailUrl = w.coverUrl
+                        )
+                    }
+                    Toast.makeText(ctx, AppStrings.tr("Queued ${chosen.size} works", "已一键加入 ${chosen.size} 个作品"), Toast.LENGTH_SHORT).show()
+                    onSwitchToQueue()
+                },
+                modifier = Modifier.fillMaxWidth().height(42.dp)
+            ) { Text(tr("Download Selected (${chosen.size}/${works.size})", "一键下载已选 (${chosen.size}/${works.size})")) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = {
+                    if (selectedIds.size == works.size) selectedIds.clear()
+                    else { selectedIds.clear(); selectedIds.addAll(works.map { it.awemeId }) }
+                }) { Text(if (selectedIds.size == works.size) tr("Clear", "全不选") else tr("Select All", "全选")) }
+                if (hasMore && !loadingAll) {
+                    TextButton(onClick = { secUid?.let { loadPage(it, nextCursor, append = true, autoAll = false) } }) {
+                        Text(tr("Load More", "加载更多"))
+                    }
+                    TextButton(onClick = { secUid?.let { loadPage(it, nextCursor, append = true, autoAll = true) } }) {
+                        Text(tr("Load All", "加载全部"))
+                    }
+                } else if (loadingAll) {
+                    TextButton(onClick = { stopAll = true }) { Text(tr("Stop", "停止")) }
+                }
+            }
+            works.forEach { w ->
+                val checked = w.awemeId in selectedIds
+                PaneloCard(
+                    onClick = { if (checked) selectedIds.remove(w.awemeId) else selectedIds.add(w.awemeId) },
+                    contentPadding = PaddingValues(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(if (checked) "✓" else "○", color = if (checked) c.accent else c.mutedForeground)
+                        if (!w.coverUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = w.coverUrl,
+                                contentDescription = w.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(48.dp).clip(RoundedCornerShape(6.dp))
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(w.title, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                buildString {
+                                    if (w.isStory) append("日常 · ")
+                                    if (w.hasLivePhoto) append("实况 ${w.imageCount}P")
+                                    else if (w.isNote) append("图文 ${w.imageCount}P")
+                                    else append(FormatOptions.formatDuration(w.durationSec))
+                                    append(" · ♥ ${FormatOptions.formatCount(w.diggCount)}")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.mutedForeground
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DouyinCommentsSheetContent(
+    initialUrl: String?,
+    onOpenDouyinLogin: (String?) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val c = PaneloTheme.colors
+    var input by remember { mutableStateOf(initialUrl.orEmpty()) }
+    var maxCap by remember { mutableIntStateOf(100) }
+    var includeReplies by remember { mutableStateOf(true) }
+    var onlyMedia by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var progressText by remember { mutableStateOf<String?>(null) }
+    var result by remember { mutableStateOf<DouyinCommentsResult?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val savedMedia = remember { mutableStateMapOf<String, Boolean>() }
+
+    fun saveMedia(url: String, prefix: String) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { LocalToolsEngine.downloadImageToGallery(ctx, url, prefix) }
+            }.onSuccess { out ->
+                savedMedia[url] = true
+                Toast.makeText(ctx, AppStrings.tr("Saved: ${out.displayName}", "已保存到相册：${out.displayName}"), Toast.LENGTH_SHORT).show()
+            }.onFailure { e ->
+                Toast.makeText(ctx, e.message ?: "下载失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SheetHeader(
+            tr("Douyin Comments & Stickers", "抖音评论与表情包"),
+            tr("Paste any Douyin share copy; tap any comment image or sticker to save straight to gallery", "粘贴分享文案自动提取链接，点击评论或回复中的图片/表情包直接保存到相册")
+        )
+        OutlinedTextField(
+            value = input,
+            onValueChange = { raw -> input = LinkExtractor.extractFirstUrl(raw) ?: raw },
+            label = { Text(tr("Douyin link / share text", "抖音链接或分享文案")) },
+            singleLine = true,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(50, 100, 200).forEach { cap ->
+                FilterChip(selected = maxCap == cap, onClick = { maxCap = cap }, label = { Text(tr("Max $cap", "上限 $cap")) })
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("Include replies", "同时采集二级回复"), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = includeReplies, onCheckedChange = { includeReplies = it })
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("Only images / stickers", "仅看含图片/表情包"), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = onlyMedia, onCheckedChange = { onlyMedia = it })
+        }
+        Button(
+            enabled = !busy && input.isNotBlank(),
+            shape = RoundedCornerShape(8.dp),
+            onClick = {
+                scope.launch {
+                    busy = true
+                    error = null
+                    progressText = AppStrings.tr("Starting…", "正在连接…")
+                    val cookie = CookieStore.cookieHeaderFor(ctx, "https://www.douyin.com/")
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            DouyinCommentsExtractor.fetchComments(
+                                rawInput = input,
+                                cookieHeader = cookie,
+                                maxComments = maxCap,
+                                includeReplies = includeReplies,
+                                onProgress = { msg -> progressText = msg }
+                            )
+                        }
+                    }.onSuccess { res ->
+                        result = res
+                        progressText = null
+                    }.onFailure { e ->
+                        error = e.message
+                        progressText = null
+                    }
+                    busy = false
+                }
+            },
+            modifier = Modifier.fillMaxWidth().height(42.dp)
+        ) {
+            if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = c.onPrimary)
+            else Text(tr("Fetch Comments", "开始提取评论"))
+        }
+        progressText?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.mutedForeground) }
+        error?.let { msg ->
+            PaneloCard(backgroundColor = c.destructiveBg, borderColor = c.destructiveBorder, contentPadding = PaddingValues(10.dp)) {
+                Text(msg, color = c.destructiveFg, style = MaterialTheme.typography.bodySmall)
+                Button(
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = { onOpenDouyinLogin(LinkExtractor.extractFirstUrl(input) ?: input.trim()) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(tr("Login Douyin", "登录抖音同步 Cookie")) }
+            }
+        }
+        result?.let { res ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = {
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                LocalToolsEngine.exportTextToDownloads(ctx, "douyin_comments_${res.awemeId}.csv", "text/csv", DouyinCommentsExtractor.formatCsv(res))
+                            }
+                            Toast.makeText(ctx, saved.locationLabel, Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text(tr("Export CSV", "导出 CSV")) }
+                OutlinedButton(
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = {
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                LocalToolsEngine.exportTextToDownloads(ctx, "douyin_comments_${res.awemeId}.html", "text/html", DouyinCommentsExtractor.formatHtml(res))
+                            }
+                            Toast.makeText(ctx, saved.locationLabel, Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text(tr("Export HTML", "导出 HTML")) }
+            }
+            val displayComments = res.comments.filter { cm ->
+                if (!onlyMedia) true else {
+                    cm.imageUrls.isNotEmpty() || cm.stickerUrl != null ||
+                        res.repliesByCid[cm.cid].orEmpty().any { r -> r.imageUrls.isNotEmpty() || r.stickerUrl != null }
+                }
+            }
+            displayComments.forEach { cm ->
+                PaneloCard(contentPadding = PaddingValues(10.dp)) {
+                    Text("${cm.userNickname}${if (cm.ipLabel.isNotBlank()) " · ${cm.ipLabel}" else ""} · ♥ ${cm.diggCount}", style = MaterialTheme.typography.labelMedium, color = c.mutedForeground)
+                    if (cm.text.isNotBlank()) Text(cm.text, style = MaterialTheme.typography.bodySmall)
+                    val imgs = buildList {
+                        addAll(cm.imageUrls)
+                        cm.stickerUrl?.let(::add)
+                    }
+                    if (imgs.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            imgs.forEach { u ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(88.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                                        .clickable { saveMedia(u, "${cm.userNickname}_cmt") }
+                                ) {
+                                    AsyncImage(model = u, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(3.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (savedMedia[u] == true) c.successFg else Color.Black.copy(alpha = 0.65f))
+                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    ) {
+                                        Text(if (savedMedia[u] == true) "✓ 已存" else "下载", color = Color.White, fontSize = 9.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    res.repliesByCid[cm.cid].orEmpty().forEach { r ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp, top = 4.dp)
+                                .border(1.dp, c.hairline, RoundedCornerShape(6.dp))
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("${r.userNickname}${if (r.replyToUsername.isNotBlank()) " → ${r.replyToUsername}" else ""} · ♥ ${r.diggCount}", style = MaterialTheme.typography.labelSmall, color = c.mutedForeground)
+                            if (r.text.isNotBlank()) Text(r.text, style = MaterialTheme.typography.bodySmall)
+                            val rImgs = buildList {
+                                addAll(r.imageUrls)
+                                r.stickerUrl?.let(::add)
+                            }
+                            if (rImgs.isNotEmpty()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    rImgs.forEach { u ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(72.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .border(1.dp, c.border, RoundedCornerShape(6.dp))
+                                                .clickable { saveMedia(u, "${r.userNickname}_reply") }
+                                        ) {
+                                            AsyncImage(model = u, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomEnd)
+                                                    .padding(2.dp)
+                                                    .clip(RoundedCornerShape(3.dp))
+                                                    .background(if (savedMedia[u] == true) c.successFg else Color.Black.copy(alpha = 0.65f))
+                                                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                                            ) {
+                                                Text(if (savedMedia[u] == true) "✓" else "存", color = Color.White, fontSize = 9.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

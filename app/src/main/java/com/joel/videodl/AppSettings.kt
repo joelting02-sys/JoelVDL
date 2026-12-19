@@ -39,6 +39,7 @@ object AppSettings {
     private const val KEY_APP_LANGUAGE = "app_language"
     private const val KEY_AUTO_CHECK_UPDATE = "auto_check_app_update"
     private const val KEY_AUTO_PARSE_CLIPBOARD = "auto_parse_clipboard"
+    private const val KEY_PINNED_TOOLS = "pinned_tools"
 
     private lateinit var prefs: SharedPreferences
 
@@ -88,6 +89,9 @@ object AppSettings {
     private val _autoParseClipboard = MutableStateFlow(true)
     val autoParseClipboard: StateFlow<Boolean> = _autoParseClipboard.asStateFlow()
 
+    private val _pinnedTools = MutableStateFlow<Set<String>>(emptySet())
+    val pinnedTools: StateFlow<Set<String>> = _pinnedTools.asStateFlow()
+
     fun init(context: Context) {
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _threads.value = prefs.getInt(KEY_THREADS, 8).let { if (it in listOf(1, 4, 8, 16)) it else 8 }
@@ -111,6 +115,7 @@ object AppSettings {
             ?.takeIf { it == "en" || it == "zh" } ?: "en"
         _autoCheckUpdate.value = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
         _autoParseClipboard.value = prefs.getBoolean(KEY_AUTO_PARSE_CLIPBOARD, true)
+        _pinnedTools.value = prefs.getStringSet(KEY_PINNED_TOOLS, emptySet())?.toSet().orEmpty()
     }
 
     fun setThreads(value: Int) {
@@ -193,6 +198,13 @@ object AppSettings {
     fun setAutoParseClipboard(enabled: Boolean) {
         _autoParseClipboard.value = enabled
         if (::prefs.isInitialized) prefs.edit().putBoolean(KEY_AUTO_PARSE_CLIPBOARD, enabled).apply()
+    }
+
+    fun togglePinnedTool(toolKey: String) {
+        val next = _pinnedTools.value.toMutableSet()
+        if (!next.add(toolKey)) next.remove(toolKey)
+        _pinnedTools.value = next
+        if (::prefs.isInitialized) prefs.edit().putStringSet(KEY_PINNED_TOOLS, next).apply()
     }
 
     fun quickQualityOption(): QualityOption {
