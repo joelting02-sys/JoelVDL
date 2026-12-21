@@ -25,7 +25,9 @@ import androidx.lifecycle.lifecycleScope
 import com.joel.videodl.ui.theme.PaneloTheme
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,6 +40,8 @@ class MainActivity : ComponentActivity() {
     private var lastPromptedClipUrl: String? = null
     private var parseState by mutableStateOf(ParseUiState())
     private var stopLoadAllFlag = false
+    private var parseJob: Job? = null
+    private var currentProfileUrl by mutableStateOf("")
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -126,7 +130,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onPasteClick = { pasteFromClipboard() },
                     onPasteAndParseClick = { pasteAndParseFromClipboard() },
-                    onParseClick = { parseUrl(urlInput) },
+                    onParseClick = { handleParseButtonClick() },
                     onOpenBrowser = { startUrl ->
                         val i = Intent(this, BrowserActivity::class.java)
                         if (!startUrl.isNullOrBlank()) {
@@ -147,6 +151,10 @@ class MainActivity : ComponentActivity() {
                     onLoadMoreProfile = { loadAll -> loadMoreProfileWorks(loadAll) },
                     onStopLoadAllProfile = { stopLoadAllFlag = true },
                     onEnqueueCreatorWorks = { profile, selected -> enqueueCreatorWorks(profile, selected) },
+                    onInspectCreatorWork = { profile, workUrl, selectedIds, activeFilter ->
+                        inspectCreatorWork(profile, workUrl, selectedIds, activeFilter)
+                    },
+                    onReturnToProfile = { returnToCreatorProfile() },
                     engineState = engineState,
                     parseState = parseState,
                     tasks = tasks,
@@ -373,11 +381,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun readClipboardText(): String? {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount <= 0) return null
+        return clip.getItemAt(0).coerceToText(this)?.toString()
+    }
+
     private fun checkClipboardForHint() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        val clip = cm.primaryClip ?: return
-        if (clip.itemCount <= 0) return
-        val text = clip.getItemAt(0).coerceToText(this)?.toString()
+        val text = readClipboardText() ?: return
         val extracted = LinkExtractor.extractFirstUrl(text)
         if (!extracted.isNullOrBlank() && extracted != urlInput.trim() && extracted != lastPromptedClipUrl) {
             lastPromptedClipUrl = extracted
@@ -392,11 +404,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pasteFromClipboard() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        val clip = cm.primaryClip
-        val text = if (clip != null && clip.itemCount > 0) {
-            clip.getItemAt(0).coerceToText(this)?.toString()
-        } else null
+        val text = readClipboardText()
         val extracted = LinkExtractor.extractFirstUrl(text) ?: text?.trim().orEmpty()
         if (extracted.isNotBlank()) {
             urlInput = extracted
@@ -407,22 +415,66 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pasteAndParseFromClipboard() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clip = cm?.primaryClip
-        val text = if (clip != null && clip.itemCount > 0) {
-            clip.getItemAt(0).coerceToText(this)?.toString()
-        } else null
+        val text = readClipboardText()
         val extracted = LinkExtractor.extractFirstUrl(text) ?: text?.trim().orEmpty()
         if (extracted.isNotBlank()) {
             urlInput = extracted
             clipboardHintUrl = null
-            parseUrlWhenReady(extracted)
+            lastPromptedClipUrl = extracted
+            parseUrlWhenReady(extracted, returnToProfile = null, forceRefresh = true)
         } else {
             Toast.makeText(this, AppStrings.tr("No link in clipboard", "剪贴板暂无链接"), Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun parseUrlWhenReady(raw: String) {
+    private fun handleParseButtonClick() {
+        if (parseState.isLoading) return
+        val decision = ParseFlowHelper.resolveParseClick(urlInput, readClipboardText())
+        if (decision.replacedFromClipboard) {
+            urlInput = decision.targetUrl
+            clipboardHintUrl = null
+            lastPromptedClipUrl = decision.targetUrl
+        }
+        if (decision.targetUrl.isBlank()) {
+            Toast.makeText(this, AppStrings.tr("Enter a valid link", "请输入有效链接"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        parseUrlWhenReady(decision.targetUrl, returnToProfile = null, forceRefresh = decision.forceRefresh)
+    }
+
+    private fun inspectCreatorWork(
+        profile: CreatorProfileUi,
+        workUrl: String,
+        selectedWorkIds: Set<String>,
+        activeFilter: String
+    ) {
+        val sourceProfileUrl = currentProfileUrl.ifBlank { urlInput.trim() }
+        val snapshot = ParseFlowHelper.createProfileSnapshot(
+            profile = profile,
+            profileUrl = sourceProfileUrl,
+            selectedWorkIds = selectedWorkIds,
+            activeFilter = activeFilter
+        )
+        stopLoadAllFlag = true
+        parseUrlWhenReady(workUrl, returnToProfile = snapshot, forceRefresh = false)
+    }
+
+    private fun returnToCreatorProfile() {
+        val snapshot = parseState.returnToProfile ?: return
+        parseJob?.cancel()
+        parseJob = null
+        stopLoadAllFlag = true
+        urlInput = snapshot.profileUrl
+        currentProfileUrl = snapshot.profileUrl
+        clipboardHintUrl = null
+        parseState = ParseFlowHelper.restoreProfileState(snapshot)
+    }
+
+    private fun parseUrlWhenReady(
+        raw: String,
+        returnToProfile: ProfileReturnSnapshot? = null,
+        forceRefresh: Boolean = false
+    ) {
         val clean = LinkExtractor.extractFirstUrl(raw) ?: raw.trim()
         val plat = PlatformDetector.detect(clean)
         if (plat in setOf(
@@ -434,285 +486,313 @@ class MainActivity : ComponentActivity() {
                 PlatformKind.BILIBILI
             )
         ) {
-            parseUrl(clean)
+            parseUrl(clean, returnToProfile = returnToProfile, forceRefresh = forceRefresh)
             return
         }
-        lifecycleScope.launch {
+        parseJob?.cancel()
+        parseJob = lifecycleScope.launch {
             val ready = App.engineState.first { it !is EngineState.Initializing }
             if (ready is EngineState.Ready) {
-                parseUrl(clean)
+                performParse(clean, returnToProfile = returnToProfile, forceRefresh = forceRefresh)
             }
         }
     }
 
-    private fun parseUrl(raw: String) {
+    private fun parseUrl(
+        raw: String,
+        returnToProfile: ProfileReturnSnapshot? = null,
+        forceRefresh: Boolean = false
+    ) {
         val cleanUrl = LinkExtractor.extractFirstUrl(raw) ?: raw.trim()
         if (cleanUrl.isBlank()) {
             Toast.makeText(this, AppStrings.tr("Enter a valid link", "请输入有效链接"), Toast.LENGTH_SHORT).show()
             return
         }
+        parseJob?.cancel()
+        parseJob = lifecycleScope.launch {
+            performParse(cleanUrl, returnToProfile = returnToProfile, forceRefresh = forceRefresh)
+        }
+    }
+
+    private suspend fun performParse(
+        cleanUrl: String,
+        returnToProfile: ProfileReturnSnapshot? = null,
+        forceRefresh: Boolean = false
+    ) {
         urlInput = cleanUrl
         clipboardHintUrl = null
         stopLoadAllFlag = true
-        parseState = ParseUiState(isLoading = true)
+        if (returnToProfile == null) {
+            currentProfileUrl = ""
+        }
+        parseState = ParseUiState(isLoading = true, returnToProfile = returnToProfile)
 
         val audioFmt = AppSettings.audioFormat.value
         val forceH264 = AppSettings.forceH264.value
 
-        lifecycleScope.launch {
-            try {
-                when {
-                    XExtractor.isXUrl(cleanUrl) -> {
-                        if (XExtractor.isProfileUrl(cleanUrl)) {
-                            val profileUi = withContext(Dispatchers.IO) {
-                                val user = XExtractor.fetchProfile(cleanUrl)
-                                val page = XExtractor.fetchProfileMedia(cleanUrl)
-                                buildXCreatorProfileUi(user, page)
-                            }
-                            parseState = ParseUiState(isLoading = false, profile = profileUi)
-                            return@launch
+        try {
+            when {
+                XExtractor.isXUrl(cleanUrl) -> {
+                    if (XExtractor.isProfileUrl(cleanUrl)) {
+                        val profileUi = withContext(Dispatchers.IO) {
+                            val user = XExtractor.fetchProfile(cleanUrl)
+                            val page = XExtractor.fetchProfileMedia(cleanUrl)
+                            buildXCreatorProfileUi(user, page)
                         }
-                        val nativeRes = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
-                                val post = XExtractor.fetchPost(cleanUrl, cookieHeader)
-                                val (m, opts) = FormatOptions.buildXMediaAndOptions(cleanUrl, post, audioFmt)
-                                if (opts.isEmpty()) throw IllegalStateException(
-                                    AppStrings.tr(
-                                        "No downloadable video or image in this X post (if age-restricted, sign in to X via Sniff Browser).",
-                                        "该推文未包含视频或图片（若为受限推文请用内置嗅探浏览器登录 X 后解析）"
-                                    )
-                                )
-                                m to opts
-                            }
-                        }
-                        if (nativeRes.isSuccess) {
-                            val (media, options) = nativeRes.getOrThrow()
-                            parseState = ParseUiState(isLoading = false, info = media, options = options)
-                        } else {
-                            val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.X, "https://x.com/", null, audioFmt, forceH264)
-                            if (ytRes != null) {
-                                parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second)
-                            } else {
-                                throw nativeRes.exceptionOrNull()
-                                    ?: IllegalStateException(AppStrings.tr("Unable to parse this X post", "无法解析该 X 帖子"))
-                            }
-                        }
+                        currentProfileUrl = cleanUrl
+                        parseState = ParseUiState(isLoading = false, profile = profileUi)
+                        return
                     }
-                    DouyinExtractor.isDouyin(cleanUrl) -> {
-                        val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
-                        val resolved = withContext(Dispatchers.IO) { DouyinExtractor.resolveShortLink(cleanUrl) }
-                        if (DouyinExtractor.isProfileUrl(resolved)) {
-                            val secUid = DouyinExtractor.extractSecUserId(resolved)
-                                ?: throw IllegalStateException("无法识别抖音主页 ID")
-                            val profileUi = withContext(Dispatchers.IO) {
-                                val meta = runCatching { DouyinExtractor.fetchProfileMeta(secUid, cookieHeader) }.getOrNull()
-                                val pageRes = runCatching {
-                                    DouyinExtractor.fetchProfilePostsPage(secUid, 0L, 18, cookieHeader)
-                                }
-                                if (pageRes.isFailure) {
-                                    val errMsg = pageRes.exceptionOrNull()?.message ?: "无法读取该抖音主页作品列表"
-                                    CreatorProfileUi(
-                                        platform = PlatformKind.DOUYIN,
-                                        profileId = secUid,
-                                        name = meta?.nickname?.takeIf { it.isNotBlank() } ?: "抖音创作者",
-                                        subtitle = if (meta != null) "作品 ${meta.awemeCount}" else "主页作品列表",
-                                        avatarUrl = meta?.avatarUrl,
-                                        bio = meta?.signature.orEmpty(),
-                                        followerCount = meta?.followerCount ?: 0L,
-                                        totalCount = meta?.awemeCount ?: 0L,
-                                        works = emptyList(),
-                                        hasMore = false,
-                                        nextCursor = null,
-                                        loadError = errMsg
-                                    )
-                                } else {
-                                    val page = pageRes.getOrThrow()
-                                    buildDouyinCreatorProfileUi(secUid, meta, page)
-                                }
-                            }
-                            parseState = ParseUiState(
-                                isLoading = false,
-                                profile = profileUi,
-                                needsDouyinLogin = profileUi.works.isEmpty() && profileUi.loadError != null
+                    val nativeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
+                            val post = XExtractor.fetchPost(cleanUrl, cookieHeader)
+                            val (m, opts) = FormatOptions.buildXMediaAndOptions(cleanUrl, post, audioFmt)
+                            if (opts.isEmpty()) throw IllegalStateException(
+                                AppStrings.tr(
+                                    "No downloadable video or image in this X post (if age-restricted, sign in to X via Sniff Browser).",
+                                    "该推文未包含视频或图片（若为受限推文请用内置嗅探浏览器登录 X 后解析）"
+                                )
                             )
-                            return@launch
-                        }
-                        val (media, options) = withContext(Dispatchers.IO) {
-                            val result = DouyinExtractor.extract(resolved, cookieHeader)
-                            val (m, opts) = FormatOptions.buildDouyinMediaAndOptions(resolved, result, audioFmt)
-                            if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in Douyin post", "该抖音作品未包含可下载的媒体流"))
                             m to opts
                         }
-                        parseState = ParseUiState(isLoading = false, info = media, options = options)
                     }
-                    XiaohongshuExtractor.isXiaohongshu(cleanUrl) -> {
-                        val nativeRes = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
-                                val note = XiaohongshuExtractor.extract(cleanUrl, cookieHeader)
-                                val (m, opts) = FormatOptions.buildXiaohongshuMediaAndOptions(cleanUrl, note, audioFmt)
-                                if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in RedNote post", "该小红书笔记未包含可下载媒体"))
-                                m to opts
-                            }
-                        }
-                        if (nativeRes.isSuccess) {
-                            val (media, options) = nativeRes.getOrThrow()
-                            parseState = ParseUiState(isLoading = false, info = media, options = options)
-                        } else {
-                            val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.XIAOHONGSHU, XiaohongshuExtractor.REFERER, XiaohongshuExtractor.DESKTOP_UA, audioFmt, forceH264)
-                            if (ytRes != null) {
-                                parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second)
-                            } else {
-                                throw nativeRes.exceptionOrNull()
-                                    ?: IllegalStateException(AppStrings.tr("Unable to parse this RedNote post", "无法解析该小红书笔记"))
-                            }
-                        }
-                    }
-                    TikTokExtractor.isTikTok(cleanUrl) -> {
-                        val nativeRes = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val r = TikTokExtractor.extract(cleanUrl)
-                                val (m, opts) = FormatOptions.buildNativeSocialMediaAndOptions(cleanUrl, r, audioFmt)
-                                if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in TikTok post", "该 TikTok 作品无可用媒体"))
-                                m to opts
-                            }
-                        }
-                        if (nativeRes.isSuccess) {
-                            val (media, options) = nativeRes.getOrThrow()
-                            parseState = ParseUiState(isLoading = false, info = media, options = options)
-                        } else {
-                            val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.TIKTOK, TikTokExtractor.REFERER, null, audioFmt, forceH264)
-                            if (ytRes != null) {
-                                parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second)
-                            } else {
-                                throw nativeRes.exceptionOrNull()
-                                    ?: IllegalStateException(AppStrings.tr("Unable to parse this TikTok link", "无法解析该 TikTok 链接"))
-                            }
-                        }
-                    }
-                    PinterestExtractor.isPinterest(cleanUrl) -> {
-                        val nativeRes = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
-                                val r = PinterestExtractor.extract(cleanUrl, cookieHeader)
-                                val (m, opts) = FormatOptions.buildNativeSocialMediaAndOptions(cleanUrl, r, audioFmt)
-                                if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in Pin", "该 Pin 无可用媒体"))
-                                m to opts
-                            }
-                        }
-                        if (nativeRes.isSuccess) {
-                            val (media, options) = nativeRes.getOrThrow()
-                            parseState = ParseUiState(isLoading = false, info = media, options = options)
-                        } else {
-                            val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.PINTEREST, PinterestExtractor.REFERER, null, audioFmt, forceH264)
-                            if (ytRes != null) {
-                                parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second)
-                            } else {
-                                throw nativeRes.exceptionOrNull()
-                                    ?: IllegalStateException(AppStrings.tr("Unable to parse Pinterest link", "无法解析该 Pinterest 链接"))
-                            }
-                        }
-                    }
-                    BilibiliExtractor.isBilibili(cleanUrl) -> {
-                        val resolved = withContext(Dispatchers.IO) { BilibiliExtractor.resolveShortUrl(cleanUrl) }
-                        val ytRes = tryParseWithYtDlp(resolved, PlatformKind.BILIBILI, BilibiliExtractor.REFERER, HttpSafeReader.DESKTOP_UA, audioFmt, forceH264)
+                    if (nativeRes.isSuccess) {
+                        val (media, options) = nativeRes.getOrThrow()
+                        parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                    } else {
+                        val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.X, "https://x.com/", null, audioFmt, forceH264)
                         if (ytRes != null) {
-                            val pages = withContext(Dispatchers.IO) {
-                                BilibiliExtractor.fetchViewPages(resolved, CookieStore.cookieHeaderFor(applicationContext, resolved))
-                            }
-                            val media = if (pages.size > 1) ytRes.first.copy(playlistEntries = pages) else ytRes.first
-                            parseState = ParseUiState(isLoading = false, info = media, options = ytRes.second)
+                            parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second, returnToProfile = returnToProfile)
                         } else {
-                            val (media, options) = withContext(Dispatchers.IO) {
-                                val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, resolved)
-                                val r = BilibiliExtractor.extract(resolved, cookieHeader)
-                                FormatOptions.buildNativeSocialMediaAndOptions(resolved, r, audioFmt)
-                            }
-                            parseState = ParseUiState(isLoading = false, info = media, options = options)
+                            throw nativeRes.exceptionOrNull()
+                                ?: IllegalStateException(AppStrings.tr("Unable to parse this X post", "无法解析该 X 帖子"))
                         }
-                    }
-                    InstagramExtractor.isInstagram(cleanUrl) -> {
-                        val resolved = withContext(Dispatchers.IO) { InstagramExtractor.resolveShareUrl(cleanUrl) }
-                        val ytRes = tryParseWithYtDlp(resolved, PlatformKind.INSTAGRAM, InstagramExtractor.REFERER, null, audioFmt, forceH264)
-                        if (ytRes != null) {
-                            parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second)
-                        } else {
-                            val (media, options) = withContext(Dispatchers.IO) {
-                                val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, resolved)
-                                val r = InstagramExtractor.extract(resolved, cookieHeader)
-                                FormatOptions.buildNativeSocialMediaAndOptions(resolved, r, audioFmt)
-                            }
-                            parseState = ParseUiState(isLoading = false, info = media, options = options)
-                        }
-                    }
-                    RedditExtractor.isReddit(cleanUrl) -> {
-                        val resolved = withContext(Dispatchers.IO) { RedditExtractor.resolveShortOrShareUrl(cleanUrl) }
-                        val ytRes = tryParseWithYtDlp(resolved, PlatformKind.REDDIT, RedditExtractor.REFERER, null, audioFmt, forceH264)
-                        if (ytRes != null) {
-                            parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second)
-                        } else {
-                            val (media, options) = withContext(Dispatchers.IO) {
-                                val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, resolved)
-                                val r = RedditExtractor.extract(resolved, cookieHeader)
-                                FormatOptions.buildNativeSocialMediaAndOptions(resolved, r, audioFmt)
-                            }
-                            parseState = ParseUiState(isLoading = false, info = media, options = options)
-                        }
-                    }
-                    else -> {
-                        val isPlaylistLink = cleanUrl.contains("list=") || cleanUrl.contains("/playlist")
-                        if (isPlaylistLink) {
-                            val playlistParsed = withContext(Dispatchers.IO) {
-                                tryParsePlaylist(cleanUrl)
-                            }
-                            if (playlistParsed != null) {
-                                parseState = ParseUiState(
-                                    isLoading = false,
-                                    info = playlistParsed,
-                                    options = listOf(AppSettings.quickQualityOption())
-                                )
-                                return@launch
-                            }
-                        }
-
-                        val ytId = YoutubeEnhancer.extractVideoId(cleanUrl)
-                        val info = withContext(Dispatchers.IO) {
-                            val request = YoutubeDLRequest(cleanUrl)
-                            request.addOption("--no-playlist")
-                            val cookieFile = CookieStore.cookieFileFor(applicationContext, cleanUrl)
-                            if (cookieFile != null) {
-                                request.addOption("--cookies", cookieFile.absolutePath)
-                            }
-                            YoutubeDL.getInstance().getInfo(request)
-                        }
-                        val (ryd, sbCount) = withContext(Dispatchers.IO) {
-                            if (ytId != null) {
-                                val r = YoutubeEnhancer.fetchDislikeStats(ytId)
-                                val s = YoutubeEnhancer.fetchSponsorSegments(ytId).size
-                                r to s
-                            } else null to 0
-                        }
-                        val options = withContext(Dispatchers.Default) {
-                            FormatOptions.buildOptions(info, audioFmt, forceH264)
-                        }
-                        parseState = ParseUiState(
-                            isLoading = false,
-                            info = info.toParsedMedia(cleanUrl, PlatformDetector.detect(cleanUrl), ryd, sbCount),
-                            options = options
-                        )
                     }
                 }
-            } catch (e: Exception) {
-                val summary = e.message
-                    ?.lines()
-                    ?.lastOrNull { it.isNotBlank() }
-                    ?: AppStrings.tr("Unable to parse this link", "无法解析该链接")
-                val needDyLogin = DouyinExtractor.isDouyin(cleanUrl) ||
-                    summary.contains("登录抖音") ||
-                    summary.contains("Cookie")
-                parseState = ParseUiState(isLoading = false, error = summary, needsDouyinLogin = needDyLogin)
+                DouyinExtractor.isDouyin(cleanUrl) -> {
+                    val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
+                    val resolved = withContext(Dispatchers.IO) { DouyinExtractor.resolveShortLink(cleanUrl) }
+                    if (DouyinExtractor.isProfileUrl(resolved)) {
+                        val secUid = DouyinExtractor.extractSecUserId(resolved)
+                            ?: throw IllegalStateException("无法识别抖音主页 ID")
+                        val profileUi = withContext(Dispatchers.IO) {
+                            val meta = runCatching { DouyinExtractor.fetchProfileMeta(secUid, cookieHeader) }.getOrNull()
+                            val pageRes = runCatching {
+                                DouyinExtractor.fetchProfilePostsPage(secUid, 0L, 18, cookieHeader)
+                            }
+                            if (pageRes.isFailure) {
+                                val errMsg = pageRes.exceptionOrNull()?.message ?: "无法读取该抖音主页作品列表"
+                                CreatorProfileUi(
+                                    platform = PlatformKind.DOUYIN,
+                                    profileId = secUid,
+                                    name = meta?.nickname?.takeIf { it.isNotBlank() } ?: "抖音创作者",
+                                    subtitle = if (meta != null) "作品 ${meta.awemeCount}" else "主页作品列表",
+                                    avatarUrl = meta?.avatarUrl,
+                                    bio = meta?.signature.orEmpty(),
+                                    followerCount = meta?.followerCount ?: 0L,
+                                    totalCount = meta?.awemeCount ?: 0L,
+                                    works = emptyList(),
+                                    hasMore = false,
+                                    nextCursor = null,
+                                    loadError = errMsg
+                                )
+                            } else {
+                                val page = pageRes.getOrThrow()
+                                buildDouyinCreatorProfileUi(secUid, meta, page)
+                            }
+                        }
+                        currentProfileUrl = cleanUrl
+                        parseState = ParseUiState(
+                            isLoading = false,
+                            profile = profileUi,
+                            needsDouyinLogin = profileUi.works.isEmpty() && profileUi.loadError != null
+                        )
+                        return
+                    }
+                    val (media, options) = withContext(Dispatchers.IO) {
+                        val result = DouyinExtractor.extract(resolved, cookieHeader, forceRefresh = forceRefresh)
+                        val (m, opts) = FormatOptions.buildDouyinMediaAndOptions(resolved, result, audioFmt)
+                        if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in Douyin post", "该抖音作品未包含可下载的媒体流"))
+                        m to opts
+                    }
+                    parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                }
+                XiaohongshuExtractor.isXiaohongshu(cleanUrl) -> {
+                    val nativeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
+                            val note = XiaohongshuExtractor.extract(cleanUrl, cookieHeader)
+                            val (m, opts) = FormatOptions.buildXiaohongshuMediaAndOptions(cleanUrl, note, audioFmt)
+                            if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in RedNote post", "该小红书笔记未包含可下载媒体"))
+                            m to opts
+                        }
+                    }
+                    if (nativeRes.isSuccess) {
+                        val (media, options) = nativeRes.getOrThrow()
+                        parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                    } else {
+                        val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.XIAOHONGSHU, XiaohongshuExtractor.REFERER, XiaohongshuExtractor.DESKTOP_UA, audioFmt, forceH264)
+                        if (ytRes != null) {
+                            parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second, returnToProfile = returnToProfile)
+                        } else {
+                            throw nativeRes.exceptionOrNull()
+                                ?: IllegalStateException(AppStrings.tr("Unable to parse this RedNote post", "无法解析该小红书笔记"))
+                        }
+                    }
+                }
+                TikTokExtractor.isTikTok(cleanUrl) -> {
+                    val nativeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val r = TikTokExtractor.extract(cleanUrl)
+                            val (m, opts) = FormatOptions.buildNativeSocialMediaAndOptions(cleanUrl, r, audioFmt)
+                            if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in TikTok post", "该 TikTok 作品无可用媒体"))
+                            m to opts
+                        }
+                    }
+                    if (nativeRes.isSuccess) {
+                        val (media, options) = nativeRes.getOrThrow()
+                        parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                    } else {
+                        val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.TIKTOK, TikTokExtractor.REFERER, null, audioFmt, forceH264)
+                        if (ytRes != null) {
+                            parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second, returnToProfile = returnToProfile)
+                        } else {
+                            throw nativeRes.exceptionOrNull()
+                                ?: IllegalStateException(AppStrings.tr("Unable to parse this TikTok link", "无法解析该 TikTok 链接"))
+                        }
+                    }
+                }
+                PinterestExtractor.isPinterest(cleanUrl) -> {
+                    val nativeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, cleanUrl)
+                            val r = PinterestExtractor.extract(cleanUrl, cookieHeader)
+                            val (m, opts) = FormatOptions.buildNativeSocialMediaAndOptions(cleanUrl, r, audioFmt)
+                            if (opts.isEmpty()) throw IllegalStateException(AppStrings.tr("No media found in Pin", "该 Pin 无可用媒体"))
+                            m to opts
+                        }
+                    }
+                    if (nativeRes.isSuccess) {
+                        val (media, options) = nativeRes.getOrThrow()
+                        parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                    } else {
+                        val ytRes = tryParseWithYtDlp(cleanUrl, PlatformKind.PINTEREST, PinterestExtractor.REFERER, null, audioFmt, forceH264)
+                        if (ytRes != null) {
+                            parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second, returnToProfile = returnToProfile)
+                        } else {
+                            throw nativeRes.exceptionOrNull()
+                                ?: IllegalStateException(AppStrings.tr("Unable to parse Pinterest link", "无法解析该 Pinterest 链接"))
+                        }
+                    }
+                }
+                BilibiliExtractor.isBilibili(cleanUrl) -> {
+                    val resolved = withContext(Dispatchers.IO) { BilibiliExtractor.resolveShortUrl(cleanUrl) }
+                    val ytRes = tryParseWithYtDlp(resolved, PlatformKind.BILIBILI, BilibiliExtractor.REFERER, HttpSafeReader.DESKTOP_UA, audioFmt, forceH264)
+                    if (ytRes != null) {
+                        val pages = withContext(Dispatchers.IO) {
+                            BilibiliExtractor.fetchViewPages(resolved, CookieStore.cookieHeaderFor(applicationContext, resolved))
+                        }
+                        val media = if (pages.size > 1) ytRes.first.copy(playlistEntries = pages) else ytRes.first
+                        parseState = ParseUiState(isLoading = false, info = media, options = ytRes.second, returnToProfile = returnToProfile)
+                    } else {
+                        val (media, options) = withContext(Dispatchers.IO) {
+                            val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, resolved)
+                            val r = BilibiliExtractor.extract(resolved, cookieHeader)
+                            FormatOptions.buildNativeSocialMediaAndOptions(resolved, r, audioFmt)
+                        }
+                        parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                    }
+                }
+                InstagramExtractor.isInstagram(cleanUrl) -> {
+                    val resolved = withContext(Dispatchers.IO) { InstagramExtractor.resolveShareUrl(cleanUrl) }
+                    val ytRes = tryParseWithYtDlp(resolved, PlatformKind.INSTAGRAM, InstagramExtractor.REFERER, null, audioFmt, forceH264)
+                    if (ytRes != null) {
+                        parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second, returnToProfile = returnToProfile)
+                    } else {
+                        val (media, options) = withContext(Dispatchers.IO) {
+                            val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, resolved)
+                            val r = InstagramExtractor.extract(resolved, cookieHeader)
+                            FormatOptions.buildNativeSocialMediaAndOptions(resolved, r, audioFmt)
+                        }
+                        parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                    }
+                }
+                RedditExtractor.isReddit(cleanUrl) -> {
+                    val resolved = withContext(Dispatchers.IO) { RedditExtractor.resolveShortOrShareUrl(cleanUrl) }
+                    val ytRes = tryParseWithYtDlp(resolved, PlatformKind.REDDIT, RedditExtractor.REFERER, null, audioFmt, forceH264)
+                    if (ytRes != null) {
+                        parseState = ParseUiState(isLoading = false, info = ytRes.first, options = ytRes.second, returnToProfile = returnToProfile)
+                    } else {
+                        val (media, options) = withContext(Dispatchers.IO) {
+                            val cookieHeader = CookieStore.cookieHeaderFor(applicationContext, resolved)
+                            val r = RedditExtractor.extract(resolved, cookieHeader)
+                            FormatOptions.buildNativeSocialMediaAndOptions(resolved, r, audioFmt)
+                        }
+                        parseState = ParseUiState(isLoading = false, info = media, options = options, returnToProfile = returnToProfile)
+                    }
+                }
+                else -> {
+                    val isPlaylistLink = cleanUrl.contains("list=") || cleanUrl.contains("/playlist")
+                    if (isPlaylistLink) {
+                        val playlistParsed = withContext(Dispatchers.IO) {
+                            tryParsePlaylist(cleanUrl)
+                        }
+                        if (playlistParsed != null) {
+                            parseState = ParseUiState(
+                                isLoading = false,
+                                info = playlistParsed,
+                                options = listOf(AppSettings.quickQualityOption()),
+                                returnToProfile = returnToProfile
+                            )
+                            return
+                        }
+                    }
+
+                    val ytId = YoutubeEnhancer.extractVideoId(cleanUrl)
+                    val info = withContext(Dispatchers.IO) {
+                        val request = YoutubeDLRequest(cleanUrl)
+                        request.addOption("--no-playlist")
+                        val cookieFile = CookieStore.cookieFileFor(applicationContext, cleanUrl)
+                        if (cookieFile != null) {
+                            request.addOption("--cookies", cookieFile.absolutePath)
+                        }
+                        YoutubeDL.getInstance().getInfo(request)
+                    }
+                    val (ryd, sbCount) = withContext(Dispatchers.IO) {
+                        if (ytId != null) {
+                            val r = YoutubeEnhancer.fetchDislikeStats(ytId)
+                            val s = YoutubeEnhancer.fetchSponsorSegments(ytId).size
+                            r to s
+                        } else null to 0
+                    }
+                    val options = withContext(Dispatchers.Default) {
+                        FormatOptions.buildOptions(info, audioFmt, forceH264)
+                    }
+                    parseState = ParseUiState(
+                        isLoading = false,
+                        info = info.toParsedMedia(cleanUrl, PlatformDetector.detect(cleanUrl), ryd, sbCount),
+                        options = options,
+                        returnToProfile = returnToProfile
+                    )
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val summary = e.message
+                ?.lines()
+                ?.lastOrNull { it.isNotBlank() }
+                ?: AppStrings.tr("Unable to parse this link", "无法解析该链接")
+            val needDyLogin = DouyinExtractor.isDouyin(cleanUrl) ||
+                summary.contains("登录抖音") ||
+                summary.contains("Cookie")
+            parseState = ParseUiState(
+                isLoading = false,
+                error = summary,
+                returnToProfile = returnToProfile,
+                needsDouyinLogin = needDyLogin
+            )
         }
     }
 
@@ -849,7 +929,9 @@ class MainActivity : ComponentActivity() {
                         isLoadingAll = false,
                         loadError = res.exceptionOrNull()?.message
                     )
-                    parseState = parseState.copy(profile = prof)
+                    if (parseState.profile?.profileId == prof.profileId) {
+                        parseState = parseState.copy(profile = prof)
+                    }
                     return@launch
                 }
                 val (added, hasMore, nextCursor) = res.getOrThrow()
@@ -860,13 +942,16 @@ class MainActivity : ComponentActivity() {
                     hasMore = hasMore && added.isNotEmpty() && merged.size < 360,
                     nextCursor = nextCursor
                 )
+                if (parseState.profile?.profileId != prof.profileId) return@launch
                 parseState = parseState.copy(profile = prof.copy(isLoadingMore = !loadAll, isLoadingAll = loadAll))
                 pagesFetched++
                 if (loadAll && prof.hasMore && !stopLoadAllFlag) {
                     kotlinx.coroutines.delay(350L)
                 }
             }
-            parseState = parseState.copy(profile = prof.copy(isLoadingMore = false, isLoadingAll = false))
+            if (parseState.profile?.profileId == prof.profileId) {
+                parseState = parseState.copy(profile = prof.copy(isLoadingMore = false, isLoadingAll = false))
+            }
         }
     }
 

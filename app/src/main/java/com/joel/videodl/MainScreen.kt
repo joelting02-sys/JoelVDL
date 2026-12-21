@@ -2,6 +2,7 @@ package com.joel.videodl
 
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -32,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -138,7 +140,16 @@ data class CreatorProfileUi(
     val nextCursor: String?,
     val isLoadingMore: Boolean = false,
     val isLoadingAll: Boolean = false,
-    val loadError: String? = null
+    val loadError: String? = null,
+    val selectedWorkIds: Set<String>? = null,
+    val activeFilter: String = "all"
+)
+
+data class ProfileReturnSnapshot(
+    val profile: CreatorProfileUi,
+    val profileUrl: String,
+    val selectedWorkIds: Set<String>,
+    val activeFilter: String = "all"
 )
 
 data class ParseUiState(
@@ -147,6 +158,7 @@ data class ParseUiState(
     val options: List<QualityOption> = emptyList(),
     val error: String? = null,
     val profile: CreatorProfileUi? = null,
+    val returnToProfile: ProfileReturnSnapshot? = null,
     val needsDouyinLogin: Boolean = false
 )
 
@@ -183,6 +195,8 @@ fun MainScreen(
     onLoadMoreProfile: (Boolean) -> Unit = {},
     onStopLoadAllProfile: () -> Unit = {},
     onEnqueueCreatorWorks: (CreatorProfileUi, List<CreatorWorkCard>) -> Unit = { _, _ -> },
+    onInspectCreatorWork: (CreatorProfileUi, String, Set<String>, String) -> Unit = { _, _, _, _ -> },
+    onReturnToProfile: () -> Unit = {},
     engineState: EngineState,
     parseState: ParseUiState,
     tasks: List<DownloadTask>,
@@ -284,6 +298,11 @@ fun MainScreen(
     val c = PaneloTheme.colors
     val activeCount = tasks.count {
         it.status == TaskStatus.QUEUED || it.status == TaskStatus.DOWNLOADING
+    }
+
+    BackHandler(enabled = ParseFlowHelper.shouldShowBackToProfile(parseState)) {
+        selectedTab = MainTab.DOWNLOAD
+        onReturnToProfile()
     }
 
     Scaffold(
@@ -427,6 +446,8 @@ fun MainScreen(
                         onEnqueueCreatorWorks(prof, selected)
                         selectedTab = MainTab.QUEUE
                     },
+                    onInspectCreatorWork = onInspectCreatorWork,
+                    onReturnToProfile = onReturnToProfile,
                     engineReady = engineState is EngineState.Ready,
                     parseState = parseState,
                     appUpdateState = appUpdateState,
@@ -577,6 +598,8 @@ private fun ParseTab(
     onLoadMoreProfile: (Boolean) -> Unit,
     onStopLoadAllProfile: () -> Unit,
     onEnqueueCreatorWorks: (CreatorProfileUi, List<CreatorWorkCard>) -> Unit,
+    onInspectCreatorWork: (CreatorProfileUi, String, Set<String>, String) -> Unit,
+    onReturnToProfile: () -> Unit,
     engineReady: Boolean,
     parseState: ParseUiState,
     appUpdateState: AppUpdateState,
@@ -855,17 +878,9 @@ private fun ParseTab(
                         )
                     }
                 } else {
-                    val nativeCapable = detectedPlatform in setOf(
-                        PlatformKind.X,
-                        PlatformKind.DOUYIN,
-                        PlatformKind.XIAOHONGSHU,
-                        PlatformKind.TIKTOK,
-                        PlatformKind.PINTEREST,
-                        PlatformKind.BILIBILI
-                    )
                     Button(
                         onClick = onParseClick,
-                        enabled = (engineReady || nativeCapable) && !parseState.isLoading,
+                        enabled = !parseState.isLoading,
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = c.primary,
@@ -889,6 +904,45 @@ private fun ParseTab(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        val returnSnapshot = parseState.returnToProfile
+        if (returnSnapshot != null && parseState.profile == null) {
+            PaneloCard(
+                onClick = onReturnToProfile,
+                backgroundColor = c.card,
+                borderColor = c.border,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = tr("Back to Profile", "返回主页"),
+                        tint = c.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = tr(
+                            "Back to Profile · ${returnSnapshot.profile.name}",
+                            "返回主页 · ${returnSnapshot.profile.name}"
+                        ),
+                        fontFamily = PaneloTheme.fonts.sansSemiBold,
+                        fontSize = 13.5.sp,
+                        color = c.foreground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    PaneloBadge(
+                        tr("${returnSnapshot.profile.works.size} works", "已加载 ${returnSnapshot.profile.works.size}"),
+                        BadgeTone.NEUTRAL
+                    )
                 }
             }
         }
@@ -933,7 +987,9 @@ private fun ParseTab(
                 onStopLoadAll = onStopLoadAllProfile,
                 onEnqueueSelected = { selected -> onEnqueueCreatorWorks(profile, selected) },
                 onOpenDouyinLogin = { onOpenDouyinLogin(urlInput.trim().takeIf { it.startsWith("http") }) },
-                onInspectWork = { workUrl -> onUseClipboardHint(workUrl) }
+                onInspectWork = { workUrl, selectedIds, activeFilter ->
+                    onInspectCreatorWork(profile, workUrl, selectedIds, activeFilter)
+                }
             )
         } else if (info != null) {
             ParsedResultCard(
@@ -1186,12 +1242,25 @@ private fun CreatorProfileCard(
     onStopLoadAll: () -> Unit,
     onEnqueueSelected: (List<CreatorWorkCard>) -> Unit,
     onOpenDouyinLogin: () -> Unit,
-    onInspectWork: (String) -> Unit
+    onInspectWork: (String, Set<String>, String) -> Unit
 ) {
     val c = PaneloTheme.colors
-    var filter by remember(profile.profileId) { mutableStateOf("all") } // all | video | note
-    val selectedIds = remember(profile.profileId, profile.works.size) {
-        mutableStateListOf<String>().apply { addAll(profile.works.map { it.id }) }
+    var filter by remember(profile.profileId, profile.activeFilter) { mutableStateOf(profile.activeFilter) } // all | video | note
+    val selectedIds = remember(profile.profileId) {
+        mutableStateListOf<String>().apply {
+            val initial = profile.selectedWorkIds ?: profile.works.map { it.id }.toSet()
+            addAll(profile.works.map { it.id }.filter { it in initial })
+        }
+    }
+    var knownWorkIds by remember(profile.profileId) {
+        mutableStateOf(profile.works.map { it.id }.toSet())
+    }
+    LaunchedEffect(profile.profileId, profile.works.size) {
+        val newlyAdded = profile.works.map { it.id }.filter { it !in knownWorkIds }
+        if (newlyAdded.isNotEmpty()) {
+            selectedIds.addAll(newlyAdded)
+            knownWorkIds = knownWorkIds + newlyAdded
+        }
     }
     val filteredWorks = remember(profile.works, filter) {
         when (filter) {
@@ -1363,7 +1432,7 @@ private fun CreatorProfileCard(
                                         tr("Detail", "详情"),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = c.accent,
-                                        modifier = Modifier.clickable { onInspectWork(work.url) }
+                                        modifier = Modifier.clickable { onInspectWork(work.url, selectedIds.toSet(), filter) }
                                     )
                                 }
                             }
