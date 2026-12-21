@@ -190,4 +190,58 @@ class DouyinExtractorTest {
         assertFalse(XExtractor.isProfileUrl("https://x.com/elonmusk/status/1234567890"))
         assertFalse(XExtractor.isProfileUrl("https://x.com/home"))
     }
+
+    @Test
+    fun parseAwemeItem_prefersH264OverByteVc2AndH265() {
+        val storyJson = org.json.JSONObject(
+            """
+            {
+              "aweme_id": "7721360218340805327",
+              "is_story": 1,
+              "is_25_story": 1,
+              "desc": "story codec test",
+              "author": { "nickname": "StoryTester" },
+              "video": {
+                "duration": 10459,
+                "width": 720,
+                "height": 1280,
+                "is_h265": 0,
+                "is_bytevc1": 0,
+                "play_addr": { "uri": "uri_main", "url_list": ["https://cdn.example.com/main_h264.mp4"] },
+                "play_addr_h264": { "uri": "uri_h264", "width": 720, "height": 1280, "url_list": ["https://cdn.example.com/avc1_720.mp4"] },
+                "bit_rate": [
+                  { "gear_name": "adapt_lowest_720_2", "is_h265": 2, "is_bytevc1": 2, "bit_rate": 336666, "FPS": 30, "play_addr": { "width": 720, "height": 1280, "url_list": ["https://cdn.example.com/bvc2.mp4"] } },
+                  { "gear_name": "adapt_lowest_720_1", "is_h265": 1, "is_bytevc1": 1, "bit_rate": 290000, "FPS": 30, "play_addr": { "width": 720, "height": 1280, "url_list": ["https://cdn.example.com/hevc.mp4"] } }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val parsed = DouyinExtractor.parseAwemeItem(storyJson)
+        assertTrue(parsed.isStory)
+        assertEquals("https://cdn.example.com/avc1_720.mp4", parsed.rawPlayUrl)
+        assertEquals("uri_h264", parsed.videoId)
+
+        val hdJson = org.json.JSONObject(
+            """
+            {
+              "aweme_id": "7721360218340805328",
+              "desc": "hd h264 test",
+              "author": { "nickname": "StoryTester" },
+              "video": {
+                "duration": 5000,
+                "width": 720,
+                "height": 1280,
+                "play_addr_h264": { "uri": "uri_h264", "width": 720, "height": 1280, "url_list": ["https://cdn.example.com/avc1_720.mp4"] },
+                "bit_rate": [
+                  { "is_h265": 0, "is_bytevc1": 0, "bit_rate": 1500000, "FPS": 30, "play_addr": { "width": 1080, "height": 1920, "url_list": ["https://cdn.example.com/avc1_1080.mp4"] } },
+                  { "is_h265": 2, "is_bytevc1": 2, "bit_rate": 900000, "FPS": 60, "play_addr": { "width": 1080, "height": 1920, "url_list": ["https://cdn.example.com/bvc2_1080.mp4"] } }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val parsedHd = DouyinExtractor.parseAwemeItem(hdJson)
+        assertEquals("https://cdn.example.com/avc1_1080.mp4", parsedHd.rawPlayUrl)
+    }
 }

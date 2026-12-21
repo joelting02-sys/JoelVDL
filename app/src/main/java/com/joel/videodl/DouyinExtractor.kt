@@ -526,51 +526,83 @@ object DouyinExtractor {
         val playUrl: String
     )
 
+    private fun videoCodecTier(isBytevc1: Int, isH265: Int): Long = when {
+        isBytevc1 >= 2 || isH265 >= 2 -> 0L // ByteVC2 (bvc2) — unsupported by OS decoders
+        isBytevc1 == 1 || isH265 == 1 -> 1L // HEVC / H.265
+        else -> 2L                          // H.264 / AVC1 — universally playable
+    }
+
     private fun extractBestVideo(videoObj: JSONObject?): RankedVideo? {
         if (videoObj == null) return null
         val durSec = ((videoObj.optLong("duration", 0L)) / 1000L).toInt().coerceAtLeast(0)
         val fallbackW = videoObj.optInt("width", 0)
         val fallbackH = videoObj.optInt("height", 0)
-        val uri = videoObj.optJSONObject("play_addr")
+        val uri = videoObj.optJSONObject("play_addr_h264")
             ?.optString("uri", "")
             ?.trim()
             ?.takeIf { it.isNotEmpty() && !isBogusAudioPlayUrl(it) }
+            ?: videoObj.optJSONObject("play_addr")
+                ?.optString("uri", "")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && !isBogusAudioPlayUrl(it) }
 
-        val bitRateArr = videoObj.optJSONArray("bit_rate")
         var bestKey: LongArray? = null
         var bestItem: RankedVideo? = null
+        fun consider(key: LongArray, candidate: RankedVideo) {
+            val better = bestKey == null ||
+                (0 until key.size).firstOrNull { k -> key[k] != bestKey!![k] }?.let { k -> key[k] > bestKey!![k] } == true
+            if (better) {
+                bestKey = key
+                bestItem = candidate
+            }
+        }
+
+        val bitRateArr = videoObj.optJSONArray("bit_rate")
         if (bitRateArr != null) {
             for (i in 0 until bitRateArr.length()) {
                 val entry = bitRateArr.optJSONObject(i) ?: continue
                 val playAddr = entry.optJSONObject("play_addr") ?: continue
                 val url = pickVideoUrlFromList(playAddr.optJSONArray("url_list")) ?: continue
+                val tier = videoCodecTier(entry.optInt("is_bytevc1", 0), entry.optInt("is_h265", 0))
                 val w = playAddr.optInt("width", fallbackW)
                 val h = playAddr.optInt("height", fallbackH)
                 val fps = entry.optLong("FPS", entry.optLong("fps", 0L))
                 val br = entry.optLong("bit_rate", 0L)
                 val dataSize = playAddr.optLong("data_size", 0L)
-                val key = longArrayOf(maxOf(w, h).toLong(), fps, br, dataSize)
-                val better = bestKey == null ||
-                    (0 until 4).firstOrNull { k -> key[k] != bestKey!![k] }?.let { k -> key[k] > bestKey!![k] } == true
-                if (better) {
-                    bestKey = key
-                    bestItem = RankedVideo(w, h, durSec, uri, url)
-                }
+                consider(
+                    longArrayOf(tier, maxOf(w, h).toLong(), fps, br, dataSize),
+                    RankedVideo(w, h, durSec, uri, url)
+                )
             }
         }
+
+        videoObj.optJSONObject("play_addr_h264")?.let { addr ->
+            pickVideoUrlFromList(addr.optJSONArray("url_list"))?.let { url ->
+                val w = addr.optInt("width", fallbackW)
+                val h = addr.optInt("height", fallbackH)
+                val dataSize = addr.optLong("data_size", 0L)
+                consider(
+                    longArrayOf(2L, maxOf(w, h).toLong(), 0L, 0L, dataSize),
+                    RankedVideo(w, h, durSec, uri, url)
+                )
+            }
+        }
+
+        videoObj.optJSONObject("play_addr")?.let { addr ->
+            pickVideoUrlFromList(addr.optJSONArray("url_list"))?.let { url ->
+                val tier = videoCodecTier(videoObj.optInt("is_bytevc1", 0), videoObj.optInt("is_h265", 0))
+                val w = addr.optInt("width", fallbackW)
+                val h = addr.optInt("height", fallbackH)
+                val dataSize = addr.optLong("data_size", 0L)
+                consider(
+                    longArrayOf(tier, maxOf(w, h).toLong(), 0L, 0L, dataSize),
+                    RankedVideo(w, h, durSec, uri, url)
+                )
+            }
+        }
+
         if (bestItem != null) return bestItem
 
-        for (addrKey in listOf("play_addr", "play_addr_h264")) {
-            val addr = videoObj.optJSONObject(addrKey) ?: continue
-            val url = pickVideoUrlFromList(addr.optJSONArray("url_list")) ?: continue
-            return RankedVideo(
-                width = addr.optInt("width", fallbackW),
-                height = addr.optInt("height", fallbackH),
-                durationSec = durSec,
-                uri = uri,
-                playUrl = url
-            )
-        }
         if (!uri.isNullOrBlank() && !uri.startsWith("http://") && !uri.startsWith("https://")) {
             val synthesized = "https://aweme.snssdk.com/aweme/v1/play/?video_id=${DouyinMobileApi.quotePlus(uri)}&ratio=default&line=0"
             return RankedVideo(
