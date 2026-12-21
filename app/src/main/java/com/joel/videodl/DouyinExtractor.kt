@@ -571,6 +571,16 @@ object DouyinExtractor {
                 playUrl = url
             )
         }
+        if (!uri.isNullOrBlank() && !uri.startsWith("http://") && !uri.startsWith("https://")) {
+            val synthesized = "https://aweme.snssdk.com/aweme/v1/play/?video_id=${DouyinMobileApi.quotePlus(uri)}&ratio=default&line=0"
+            return RankedVideo(
+                width = fallbackW,
+                height = fallbackH,
+                durationSec = durSec,
+                uri = uri,
+                playUrl = synthesized
+            )
+        }
         return null
     }
 
@@ -628,6 +638,8 @@ object DouyinExtractor {
             item.optInt("story_ttl", 0) > 0 ||
             item.optBoolean("is_story", false) ||
             item.optInt("is_24_story", 0) == 1 ||
+            item.optInt("is_25_story", 0) == 1 ||
+            item.optBoolean("is_25_story", false) ||
             (!item.isNull("story_info") && item.optJSONObject("story_info") != null)
 
         var musicUrl = item.optJSONObject("music")
@@ -905,6 +917,22 @@ object DouyinExtractor {
         }
 
         val bundle = prepareCookieBundle(cookieHeader, fetchTtwidIfMissing = true)
+        val cookieForMobile = if (bundle.isLoggedIn) bundle.cookieHeader else null
+
+        // Fast-path: stories are filtered out on Web APIs with story_25_filter.
+        if (preferStory) {
+            val mobileDetail = runCatching {
+                DouyinMobileApi.fetchAwemeDetail(awemeId, cookieForMobile)
+            }.getOrNull()
+            if (mobileDetail != null) {
+                val parsed = runCatching { parseAwemeItem(mobileDetail) }.getOrNull()
+                if (parsed != null) {
+                    val finalRes = parsed.copy(isStory = true)
+                    primeCache(listOf(finalRes))
+                    return finalRes
+                }
+            }
+        }
 
         val steps: List<() -> DouyinResult?> = if (bundle.isLoggedIn) {
             listOf(
@@ -947,12 +975,26 @@ object DouyinExtractor {
             }
         }
 
+        // Mobile App API fallback (covers story_25_filter discovered on /video/ share links).
+        if (!preferStory) {
+            val mobileDetail = runCatching {
+                DouyinMobileApi.fetchAwemeDetail(awemeId, cookieForMobile)
+            }.getOrNull()
+            if (mobileDetail != null) {
+                val parsed = runCatching { parseAwemeItem(mobileDetail) }.getOrNull()
+                if (parsed != null) {
+                    primeCache(listOf(parsed))
+                    return parsed
+                }
+            }
+        }
+
         if (preferStory) {
             throw IllegalStateException(
                 if (!bundle.isLoggedIn) {
-                    "未能解析该抖音「日常」动态：请先点击「登录抖音」同步账号 Cookie 后重试"
+                    "未能解析该抖音「日常」动态：已尝试网页端与手机 App 接口（aid=1128），请先点击「登录抖音」同步账号 Cookie 后重试"
                 } else {
-                    "未能解析该抖音「日常」动态：可能已过期、仅互关可见，或 Cookie 已失效"
+                    "未能解析该抖音「日常」动态：已尝试网页端与手机 App 接口（aid=1128），可能已过期、已删除，或需要手机端 App 登录态 / 互关权限"
                 }
             )
         }
