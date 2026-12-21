@@ -15,7 +15,12 @@ data class DouyinCommentItem(
     val imageUrls: List<String>,
     val stickerUrl: String?,
     val replyCommentTotal: Long,
-    val ipLabel: String
+    val ipLabel: String,
+    val userSecUid: String = "",
+    val userUniqueId: String = "",
+    val userProfileUrl: String = "",
+    val userSignature: String = "",
+    val userGender: Int = 0
 )
 
 data class DouyinReplyItem(
@@ -30,8 +35,46 @@ data class DouyinReplyItem(
     val imageUrls: List<String>,
     val stickerUrl: String?,
     val replyToUsername: String,
-    val ipLabel: String
+    val ipLabel: String,
+    val userSecUid: String = "",
+    val userUniqueId: String = "",
+    val userProfileUrl: String = "",
+    val userSignature: String = "",
+    val userGender: Int = 0
 )
+
+data class DouyinExportUser(
+    val userKey: String,
+    val secUid: String,
+    val nickname: String,
+    val uniqueId: String,
+    val profileUrl: String,
+    val avatarUrl: String,
+    val signature: String,
+    val genderCode: Int,
+    val ipLabel: String,
+    val province: String,
+    val city: String,
+    val country: String,
+    val followerCount: Long? = null,
+    val totalFavorited: Long? = null,
+    val awemeCount: Long? = null,
+    val commentCount: Int = 0,
+    val sampleComments: List<String> = emptyList()
+) {
+    val genderLabel: String
+        get() = DouyinCommentsExtractor.genderLabel(genderCode)
+
+    val displayRegion: String
+        get() {
+            val provCity = listOf(province.trim(), city.trim()).filter { it.isNotEmpty() }.distinct().joinToString(" ")
+            if (provCity.isNotEmpty()) return provCity
+            val c = country.trim()
+            if (c.isNotEmpty()) return c
+            val ip = DouyinCommentsExtractor.stripIpPrefix(ipLabel)
+            return ip.ifEmpty { "未知" }
+        }
+}
 
 data class DouyinCommentsResult(
     val awemeId: String,
@@ -87,6 +130,11 @@ object DouyinCommentsExtractor {
                 val cid = c.optString("cid", "").trim()
                 if (cid.isEmpty() || !seen.add(cid)) continue
                 val user = c.optJSONObject("user")
+                val secUid = user?.optString("sec_uid", "").orEmpty().trim()
+                    .ifEmpty { user?.optString("sec_user_id", "").orEmpty().trim() }
+                val uniqueId = user?.optString("unique_id", "").orEmpty().trim()
+                    .ifEmpty { user?.optString("short_id", "").orEmpty().trim() }
+                val profileUrl = if (secUid.isNotEmpty()) "https://www.douyin.com/user/$secUid" else ""
                 items += DouyinCommentItem(
                     awemeId = awemeId,
                     cid = cid,
@@ -98,7 +146,12 @@ object DouyinCommentsExtractor {
                     imageUrls = extractImageUrls(c),
                     stickerUrl = extractStickerUrl(c),
                     replyCommentTotal = c.optLong("reply_comment_total", 0L),
-                    ipLabel = c.optString("ip_label", "").trim()
+                    ipLabel = c.optString("ip_label", "").trim(),
+                    userSecUid = secUid,
+                    userUniqueId = uniqueId,
+                    userProfileUrl = profileUrl,
+                    userSignature = user?.optString("signature", "").orEmpty().trim(),
+                    userGender = user?.optInt("gender", 0) ?: 0
                 )
             }
         }
@@ -117,6 +170,11 @@ object DouyinCommentsExtractor {
                 val replyId = r.optString("cid", "").trim()
                 if (replyId.isEmpty() || !seen.add(replyId)) continue
                 val user = r.optJSONObject("user")
+                val secUid = user?.optString("sec_uid", "").orEmpty().trim()
+                    .ifEmpty { user?.optString("sec_user_id", "").orEmpty().trim() }
+                val uniqueId = user?.optString("unique_id", "").orEmpty().trim()
+                    .ifEmpty { user?.optString("short_id", "").orEmpty().trim() }
+                val profileUrl = if (secUid.isNotEmpty()) "https://www.douyin.com/user/$secUid" else ""
                 items += DouyinReplyItem(
                     awemeId = awemeId,
                     cid = commentId,
@@ -129,7 +187,12 @@ object DouyinCommentsExtractor {
                     imageUrls = extractImageUrls(r),
                     stickerUrl = extractStickerUrl(r),
                     replyToUsername = r.optString("reply_to_username", "").trim(),
-                    ipLabel = r.optString("ip_label", "").trim()
+                    ipLabel = r.optString("ip_label", "").trim(),
+                    userSecUid = secUid,
+                    userUniqueId = uniqueId,
+                    userProfileUrl = profileUrl,
+                    userSignature = user?.optString("signature", "").orEmpty().trim(),
+                    userGender = user?.optInt("gender", 0) ?: 0
                 )
             }
         }
@@ -317,6 +380,197 @@ object DouyinCommentsExtractor {
             repliesByCid = repliesByCid,
             warning = warning
         )
+    }
+
+    fun genderLabel(code: Int): String = when (code) {
+        2 -> "女"
+        1 -> "男"
+        else -> "未知"
+    }
+
+    fun stripIpPrefix(raw: String): String {
+        var s = raw.trim()
+        for (prefix in listOf("IP属地：", "IP属地:", "IP：", "IP:")) {
+            if (s.startsWith(prefix, ignoreCase = true)) {
+                s = s.substring(prefix.length).trim()
+                break
+            }
+        }
+        return s
+    }
+
+    fun resolveProfileUrl(profileUrl: String, secUid: String): String {
+        val cleanUrl = profileUrl.trim()
+        if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) return cleanUrl
+        val cleanSec = secUid.trim()
+        return if (cleanSec.isNotEmpty()) "https://www.douyin.com/user/$cleanSec" else ""
+    }
+
+    private data class MutableUserAgg(
+        val userKey: String,
+        var secUid: String,
+        var nickname: String,
+        var uniqueId: String,
+        var profileUrl: String,
+        var avatarUrl: String,
+        var signature: String,
+        var genderCode: Int,
+        var ipLabel: String,
+        var commentCount: Int = 0,
+        val sampleComments: MutableList<String> = mutableListOf()
+    )
+
+    fun aggregateUsers(result: DouyinCommentsResult): List<DouyinExportUser> {
+        val map = LinkedHashMap<String, MutableUserAgg>()
+
+        fun upsert(
+            secUid: String,
+            nickname: String,
+            uniqueId: String,
+            profileUrl: String,
+            avatarUrl: String,
+            signature: String,
+            genderCode: Int,
+            ipLabel: String,
+            text: String,
+            fallbackCid: String
+        ) {
+            val cleanSec = secUid.trim()
+            val cleanNick = nickname.trim()
+            val key = cleanSec.ifEmpty { cleanNick.ifEmpty { "anon_$fallbackCid" } }
+            val resolvedProfile = resolveProfileUrl(profileUrl, cleanSec)
+            val entry = map.getOrPut(key) {
+                MutableUserAgg(
+                    userKey = key,
+                    secUid = cleanSec,
+                    nickname = cleanNick,
+                    uniqueId = uniqueId.trim(),
+                    profileUrl = resolvedProfile,
+                    avatarUrl = avatarUrl.trim(),
+                    signature = signature.trim(),
+                    genderCode = genderCode,
+                    ipLabel = stripIpPrefix(ipLabel)
+                )
+            }
+            if (entry.secUid.isEmpty() && cleanSec.isNotEmpty()) entry.secUid = cleanSec
+            if (entry.nickname.isEmpty() && cleanNick.isNotEmpty()) entry.nickname = cleanNick
+            if (entry.uniqueId.isEmpty() && uniqueId.isNotBlank()) entry.uniqueId = uniqueId.trim()
+            if (entry.profileUrl.isEmpty() && resolvedProfile.isNotEmpty()) entry.profileUrl = resolvedProfile
+            if (entry.avatarUrl.isEmpty() && avatarUrl.isNotBlank()) entry.avatarUrl = avatarUrl.trim()
+            if (entry.signature.isEmpty() && signature.isNotBlank()) entry.signature = signature.trim()
+            if (entry.genderCode == 0 && genderCode != 0) entry.genderCode = genderCode
+            if (entry.ipLabel.isEmpty() && ipLabel.isNotBlank()) entry.ipLabel = stripIpPrefix(ipLabel)
+            entry.commentCount += 1
+            val trimmedText = text.trim()
+            if (trimmedText.isNotEmpty() && entry.sampleComments.size < 3) {
+                val clipped = if (trimmedText.length > 140) trimmedText.take(140) + "…" else trimmedText
+                if (clipped !in entry.sampleComments) {
+                    entry.sampleComments += clipped
+                }
+            }
+        }
+
+        for (c in result.comments) {
+            upsert(
+                secUid = c.userSecUid,
+                nickname = c.userNickname,
+                uniqueId = c.userUniqueId,
+                profileUrl = c.userProfileUrl,
+                avatarUrl = c.userAvatar,
+                signature = c.userSignature,
+                genderCode = c.userGender,
+                ipLabel = c.ipLabel,
+                text = c.text,
+                fallbackCid = c.cid
+            )
+            result.repliesByCid[c.cid].orEmpty().forEach { r ->
+                upsert(
+                    secUid = r.userSecUid,
+                    nickname = r.userNickname,
+                    uniqueId = r.userUniqueId,
+                    profileUrl = r.userProfileUrl,
+                    avatarUrl = r.userAvatar,
+                    signature = r.userSignature,
+                    genderCode = r.userGender,
+                    ipLabel = r.ipLabel,
+                    text = r.text,
+                    fallbackCid = r.replyId
+                )
+            }
+        }
+
+        return map.values.map {
+            DouyinExportUser(
+                userKey = it.userKey,
+                secUid = it.secUid,
+                nickname = it.nickname,
+                uniqueId = it.uniqueId,
+                profileUrl = it.profileUrl,
+                avatarUrl = it.avatarUrl,
+                signature = it.signature,
+                genderCode = it.genderCode,
+                ipLabel = it.ipLabel,
+                province = "",
+                city = "",
+                country = "",
+                commentCount = it.commentCount,
+                sampleComments = it.sampleComments.toList()
+            )
+        }
+    }
+
+    fun enrichUsersWithProfiles(
+        users: List<DouyinExportUser>,
+        cookieHeader: String?,
+        maxEnrich: Int = 100,
+        delayMs: Long = 220L,
+        onProgress: (String) -> Unit = {}
+    ): List<DouyinExportUser> {
+        val targetIndices = users.indices.filter { users[it].secUid.isNotBlank() }.take(maxEnrich)
+        if (targetIndices.isEmpty()) return users
+        val mutable = users.toMutableList()
+
+        targetIndices.forEachIndexed { idx, userIdx ->
+            onProgress("正在补全用户主页资料 (${idx + 1}/${targetIndices.size})…")
+            val cur = mutable[userIdx]
+            val mobile = runCatching {
+                DouyinMobileApi.fetchUserProfile(cur.secUid, cookieHeader)
+            }.getOrNull()
+            if (mobile != null) {
+                mutable[userIdx] = cur.copy(
+                    nickname = cur.nickname.ifBlank { mobile.nickname },
+                    uniqueId = cur.uniqueId.ifBlank { mobile.uniqueId },
+                    avatarUrl = cur.avatarUrl.ifBlank { mobile.avatarUrl },
+                    signature = cur.signature.ifBlank { mobile.signature },
+                    genderCode = if (cur.genderCode != 0) cur.genderCode else mobile.gender,
+                    ipLabel = cur.ipLabel.ifBlank { stripIpPrefix(mobile.ipLocation) },
+                    province = cur.province.ifBlank { mobile.province },
+                    city = cur.city.ifBlank { mobile.city },
+                    country = cur.country.ifBlank { mobile.country },
+                    followerCount = mobile.followerCount ?: cur.followerCount,
+                    totalFavorited = mobile.totalFavorited ?: cur.totalFavorited,
+                    awemeCount = mobile.awemeCount ?: cur.awemeCount
+                )
+            } else {
+                val webMeta = runCatching {
+                    DouyinExtractor.fetchProfileMeta(cur.secUid, cookieHeader)
+                }.getOrNull()
+                if (webMeta != null) {
+                    mutable[userIdx] = cur.copy(
+                        nickname = cur.nickname.ifBlank { webMeta.nickname },
+                        avatarUrl = cur.avatarUrl.ifBlank { webMeta.avatarUrl.orEmpty() },
+                        signature = cur.signature.ifBlank { webMeta.signature },
+                        followerCount = webMeta.followerCount.takeIf { it > 0 } ?: cur.followerCount,
+                        totalFavorited = webMeta.totalFavorited.takeIf { it > 0 } ?: cur.totalFavorited,
+                        awemeCount = webMeta.awemeCount.takeIf { it > 0 } ?: cur.awemeCount
+                    )
+                }
+            }
+            if (idx + 1 < targetIndices.size && delayMs > 0L) {
+                runCatching { Thread.sleep(delayMs) }
+            }
+        }
+        return mutable
     }
 
     private fun csvCell(raw: String): String {

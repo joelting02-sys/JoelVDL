@@ -94,6 +94,7 @@ import com.joel.videodl.AppStrings
 import com.joel.videodl.CookieStore
 import com.joel.videodl.DouyinCommentsExtractor
 import com.joel.videodl.DouyinCommentsResult
+import com.joel.videodl.DouyinExcelExporter
 import com.joel.videodl.DouyinExtractor
 import com.joel.videodl.DouyinProfileMeta
 import com.joel.videodl.DouyinProfileWork
@@ -147,7 +148,7 @@ private enum class ToolId(
     val keywords: String
 ) {
     DOUYIN_PROFILE("Douyin Profile Batch", "抖音主页全量下载", "List creator works & batch download", "解析主页全部作品并一键勾选下载", ToolCategory.X_SOCIAL, Icons.Outlined.VideoLibrary, "douyin profile 主页 批量 抖音 作品"),
-    DOUYIN_COMMENTS("Douyin Comments", "抖音评论与表情包", "Fetch replies & tap-save stickers", "采评论二级回复、点下表情包图片", ToolCategory.X_SOCIAL, Icons.Outlined.Forum, "douyin comment reply sticker 评论 表情包 抖音"),
+    DOUYIN_COMMENTS("Douyin Comments", "抖音评论与表情包", "Fetch replies, export Excel (.xlsx) & tap-save stickers", "采评论补全性别头像、导出 Excel 与表情包", ToolCategory.X_SOCIAL, Icons.Outlined.Forum, "douyin comment reply sticker excel xlsx 评论 表情包 抖音 表格"),
     X_THREAD("Thread Unroller", "长推展开", "Expand full X thread & export MD/HTML", "还原整条 Thread 并导出 MD/HTML", ToolCategory.X_SOCIAL, Icons.Outlined.Forum, "x twitter thread 长推"),
     X_CARD("Post to PNG Card", "帖子转 PNG 卡片", "Render clean shareable PNG card", "生成高质感无水印分享图", ToolCategory.X_SOCIAL, Icons.Outlined.Image, "x twitter card png 截图"),
     X_PROFILE("X Profile & Media", "X 主页透视与拉取", "Analyze profile & batch grab media", "分析互动率并批量下主页媒体", ToolCategory.X_SOCIAL, Icons.Outlined.PersonSearch, "x twitter profile media 主页"),
@@ -1908,8 +1909,13 @@ private fun DouyinCommentsSheetContent(
     var input by remember { mutableStateOf(initialUrl.orEmpty()) }
     var maxCap by remember { mutableIntStateOf(100) }
     var includeReplies by remember { mutableStateOf(true) }
+    var enrichProfiles by remember { mutableStateOf(true) }
+    var embedAvatars by remember { mutableStateOf(true) }
     var onlyMedia by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var exportingExcel by remember { mutableStateOf(false) }
+    var exportStatus by remember { mutableStateOf<String?>(null) }
+    var lastSavedExcel by remember { mutableStateOf<LocalToolsEngine.SavedOutput?>(null) }
     var progressText by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<DouyinCommentsResult?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -1942,7 +1948,7 @@ private fun DouyinCommentsSheetContent(
             modifier = Modifier.fillMaxWidth()
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(50, 100, 200).forEach { cap ->
+            listOf(50, 100, 200, 500).forEach { cap ->
                 FilterChip(selected = maxCap == cap, onClick = { maxCap = cap }, label = { Text(tr("Max $cap", "上限 $cap")) })
             }
         }
@@ -1951,16 +1957,26 @@ private fun DouyinCommentsSheetContent(
             Switch(checked = includeReplies, onCheckedChange = { includeReplies = it })
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("Enrich user profiles (gender / region)", "补全用户主页资料（性别 / 地区 / 粉丝）"), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = enrichProfiles, onCheckedChange = { enrichProfiles = it })
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("Embed avatars in Excel", "Excel 嵌入用户头像"), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = embedAvatars, onCheckedChange = { embedAvatars = it })
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(tr("Only images / stickers", "仅看含图片/表情包"), style = MaterialTheme.typography.bodyMedium)
             Switch(checked = onlyMedia, onCheckedChange = { onlyMedia = it })
         }
         Button(
-            enabled = !busy && input.isNotBlank(),
+            enabled = !busy && !exportingExcel && input.isNotBlank(),
             shape = RoundedCornerShape(8.dp),
             onClick = {
                 scope.launch {
                     busy = true
                     error = null
+                    lastSavedExcel = null
+                    exportStatus = null
                     progressText = AppStrings.tr("Starting…", "正在连接…")
                     val cookie = CookieStore.cookieHeaderFor(ctx, "https://www.douyin.com/")
                     runCatching {
@@ -2000,31 +2016,121 @@ private fun DouyinCommentsSheetContent(
             }
         }
         result?.let { res ->
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    shape = RoundedCornerShape(8.dp),
-                    onClick = {
-                        scope.launch {
-                            val saved = withContext(Dispatchers.IO) {
-                                LocalToolsEngine.exportTextToDownloads(ctx, "douyin_comments_${res.awemeId}.csv", "text/csv", DouyinCommentsExtractor.formatCsv(res))
+            val totalReplies = remember(res) { res.repliesByCid.values.sumOf { it.size } }
+            val uniqueUsers = remember(res) { DouyinCommentsExtractor.aggregateUsers(res).size }
+            Text(
+                tr(
+                    "${res.comments.size} comments · $totalReplies replies · $uniqueUsers unique users",
+                    "共 ${res.comments.size} 条评论 · $totalReplies 条回复 · $uniqueUsers 位去重用户"
+                ),
+                style = MaterialTheme.typography.labelMedium,
+                color = c.mutedForeground
+            )
+            Button(
+                enabled = !exportingExcel && !busy,
+                shape = RoundedCornerShape(8.dp),
+                onClick = {
+                    scope.launch {
+                        exportingExcel = true
+                        exportStatus = AppStrings.tr("Aggregating users…", "正在聚合用户…")
+                        val cookie = CookieStore.cookieHeaderFor(ctx, "https://www.douyin.com/")
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                var users = DouyinCommentsExtractor.aggregateUsers(res)
+                                if (enrichProfiles) {
+                                    users = DouyinCommentsExtractor.enrichUsersWithProfiles(
+                                        users = users,
+                                        cookieHeader = cookie,
+                                        maxEnrich = 100,
+                                        delayMs = 220L,
+                                        onProgress = { msg -> exportStatus = msg }
+                                    )
+                                }
+                                val avatars = if (embedAvatars) {
+                                    DouyinExcelExporter.downloadAvatarPngThumbnails(
+                                        users = users,
+                                        maxAvatars = 120,
+                                        onProgress = { msg -> exportStatus = msg }
+                                    )
+                                } else emptyMap()
+                                exportStatus = AppStrings.tr("Building Excel workbook…", "正在生成 Excel…")
+                                val bytes = DouyinExcelExporter.buildWorkbookBytes(
+                                    result = res,
+                                    users = users,
+                                    avatarPngsByUrl = avatars
+                                )
+                                LocalToolsEngine.exportBytesToDownloads(
+                                    context = ctx,
+                                    fileName = "douyin_comments_${res.awemeId}.xlsx",
+                                    mimeType = DouyinExcelExporter.XLSX_MIME_TYPE,
+                                    bytes = bytes
+                                )
                             }
-                            Toast.makeText(ctx, saved.locationLabel, Toast.LENGTH_LONG).show()
+                        }.onSuccess { saved ->
+                            lastSavedExcel = saved
+                            exportStatus = null
+                            Toast.makeText(
+                                ctx,
+                                AppStrings.tr("Saved Excel: ${saved.locationLabel}", "已保存 Excel：${saved.locationLabel}"),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }.onFailure { e ->
+                            exportStatus = null
+                            Toast.makeText(
+                                ctx,
+                                e.message ?: AppStrings.tr("Excel export failed", "导出 Excel 失败"),
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text(tr("Export CSV", "导出 CSV")) }
-                OutlinedButton(
-                    shape = RoundedCornerShape(8.dp),
-                    onClick = {
-                        scope.launch {
-                            val saved = withContext(Dispatchers.IO) {
-                                LocalToolsEngine.exportTextToDownloads(ctx, "douyin_comments_${res.awemeId}.html", "text/html", DouyinCommentsExtractor.formatHtml(res))
-                            }
-                            Toast.makeText(ctx, saved.locationLabel, Toast.LENGTH_LONG).show()
-                        }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text(tr("Export HTML", "导出 HTML")) }
+                        exportingExcel = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(42.dp)
+            ) {
+                if (exportingExcel) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = c.onPrimary)
+                } else {
+                    Text(tr("Export Excel (.xlsx)", "导出 Excel (.xlsx)"))
+                }
+            }
+            exportStatus?.let { msg ->
+                Text(msg, style = MaterialTheme.typography.bodySmall, color = c.mutedForeground)
+            }
+            lastSavedExcel?.let { saved ->
+                PaneloCard(contentPadding = PaddingValues(10.dp)) {
+                    Text(
+                        AppStrings.tr("Saved: ${saved.locationLabel}", "已保存：${saved.locationLabel}"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.successFg
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            shape = RoundedCornerShape(8.dp),
+                            onClick = {
+                                if (!LocalToolsEngine.openFileUri(ctx, saved.uri, saved.mimeType)) {
+                                    Toast.makeText(
+                                        ctx,
+                                        AppStrings.tr("No Excel app found, try Share", "未找到可打开 Excel 的应用，可点击分享"),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(tr("Open Excel", "打开 Excel")) }
+                        OutlinedButton(
+                            shape = RoundedCornerShape(8.dp),
+                            onClick = {
+                                LocalToolsEngine.shareFileUri(
+                                    ctx,
+                                    saved.uri,
+                                    saved.mimeType,
+                                    AppStrings.tr("Share Excel", "分享 Excel")
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(tr("Share", "分享")) }
+                    }
+                }
             }
             val displayComments = res.comments.filter { cm ->
                 if (!onlyMedia) true else {

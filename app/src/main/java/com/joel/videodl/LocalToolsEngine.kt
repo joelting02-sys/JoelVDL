@@ -699,6 +699,36 @@ object LocalToolsEngine {
         }
     }
 
+    fun exportBytesToDownloads(context: Context, fileName: String, mimeType: String, bytes: ByteArray): SavedOutput {
+        return saveBytesToPublic(context, sanitizeFileName(fileName), mimeType, usePictures = false) { out ->
+            out.write(bytes)
+        }
+    }
+
+    fun openFileUri(context: Context, uri: Uri, mimeType: String): Boolean = runCatching {
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    fun shareFileUri(context: Context, uri: Uri, mimeType: String, title: String) {
+        runCatching {
+            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = android.content.Intent.createChooser(send, title).apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        }
+    }
+
     fun batchConvertImages(
         context: Context,
         uris: List<Uri>,
@@ -1024,6 +1054,7 @@ object LocalToolsEngine {
         "webp" -> "image/webp"
         "jpg", "jpeg" -> "image/jpeg"
         "pdf" -> "application/pdf"
+        "xlsx" -> DouyinExcelExporter.XLSX_MIME_TYPE
         else -> "video/mp4"
     }
 

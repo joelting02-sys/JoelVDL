@@ -74,6 +74,22 @@ object DouyinMobileApi {
         val openudid: String
     )
 
+    data class DouyinMobileUserProfile(
+        val secUid: String,
+        val nickname: String,
+        val uniqueId: String,
+        val avatarUrl: String,
+        val signature: String,
+        val gender: Int,
+        val province: String,
+        val city: String,
+        val country: String,
+        val ipLocation: String,
+        val followerCount: Long?,
+        val totalFavorited: Long?,
+        val awemeCount: Long?
+    )
+
     private val deviceLock = Any()
 
     @Volatile
@@ -881,6 +897,118 @@ object DouyinMobileApi {
             }
         }
 
+        return null
+    }
+
+    private fun firstAvatarUrl(user: JSONObject): String {
+        for (field in listOf("avatar_thumb", "avatar_medium", "avatar_larger")) {
+            val urls = user.optJSONObject(field)?.optJSONArray("url_list") ?: continue
+            for (i in 0 until urls.length()) {
+                val u = urls.optString(i, "").trim()
+                if (u.isNotEmpty()) return u
+            }
+        }
+        return ""
+    }
+
+    private fun optLongOrNull(obj: JSONObject, key: String): Long? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val v = obj.opt(key)
+        return when (v) {
+            is Number -> v.toLong()
+            is String -> v.trim().toLongOrNull()
+            else -> null
+        }
+    }
+
+    /**
+     * Fetches user profile from `/aweme/v1/user/profile/other/` via the Douyin Mobile App API (`aid=1128`).
+     * Passing `cookieHeader` includes the Cookie in both the HTTP `Cookie` header and `X-Gorgon`'s
+     * cookie MD5 slot, unlocking public `gender` (1/2), `province`, `city`, and counts.
+     */
+    fun fetchUserProfile(secUid: String, cookieHeader: String? = null): DouyinMobileUserProfile? {
+        val cleanSecUid = secUid.trim()
+        if (cleanSecUid.isEmpty()) return null
+        val cleanCookie = cookieHeader?.trim().orEmpty()
+
+        for (attempt in 0 until MAX_DEVICE_ATTEMPTS) {
+            val device = ensureDevice() ?: return null
+            var sawRejected = false
+
+            for (profile in listOf(SignProfile.CLEAN_0404, SignProfile.FULL_8404)) {
+                for (host in AUTH_DETAIL_HOSTS) {
+                    val unix = System.currentTimeMillis() / 1000L
+                    val millis = System.currentTimeMillis()
+                    val params = commonParams()
+                    params += "sec_user_id" to cleanSecUid
+                    params += "device_id" to device.deviceId
+                    params += "iid" to device.iid
+                    params += "cdid" to device.cdid
+                    params += "openudid" to device.openudid
+                    params += "ts" to unix.toString()
+                    params += "_rticket" to millis.toString()
+                    val query = encodeQuery(params)
+
+                    val conn = try {
+                        (URL("https://$host/aweme/v1/user/profile/other/?$query").openConnection() as HttpURLConnection).apply {
+                            instanceFollowRedirects = false
+                            connectTimeout = TIMEOUT_MS
+                            readTimeout = TIMEOUT_MS
+                            requestMethod = "GET"
+                            applySignedHeaders(this, query, "", cleanCookie, device.deviceId, profile, false)
+                        }
+                    } catch (_: Exception) {
+                        continue
+                    }
+
+                    try {
+                        if (conn.responseCode != 200) continue
+                        val raw = readCapped(conn, MAX_RESPONSE_BYTES) ?: continue
+                        if (raw.isEmpty()) {
+                            sawRejected = true
+                            continue
+                        }
+                        val root = try {
+                            JSONObject(String(raw, Charsets.UTF_8))
+                        } catch (_: Exception) {
+                            sawRejected = true
+                            continue
+                        }
+                        val user = root.optJSONObject("user") ?: continue
+                        val resolvedSecUid = user.optString("sec_uid", "").trim()
+                            .ifEmpty { user.optString("sec_user_id", "").trim() }
+                            .ifEmpty { cleanSecUid }
+                        val uniqueId = user.optString("unique_id", "").trim()
+                            .ifEmpty { user.optString("short_id", "").trim() }
+                        return DouyinMobileUserProfile(
+                            secUid = resolvedSecUid,
+                            nickname = user.optString("nickname", "").trim(),
+                            uniqueId = uniqueId,
+                            avatarUrl = firstAvatarUrl(user),
+                            signature = user.optString("signature", "").trim(),
+                            gender = user.optInt("gender", 0),
+                            province = user.optString("province", "").trim(),
+                            city = user.optString("city", "").trim(),
+                            country = user.optString("country", "").trim(),
+                            ipLocation = user.optString("ip_location", "").trim(),
+                            followerCount = optLongOrNull(user, "follower_count"),
+                            totalFavorited = optLongOrNull(user, "total_favorited"),
+                            awemeCount = optLongOrNull(user, "aweme_count")
+                        )
+                    } catch (_: Exception) {
+                        continue
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
+
+            if (sawRejected && attempt + 1 < MAX_DEVICE_ATTEMPTS) {
+                evictDevice(device)
+                continue
+            }
+            break
+        }
         return null
     }
 }
