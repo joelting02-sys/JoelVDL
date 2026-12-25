@@ -315,6 +315,7 @@ object MediaLibraryRepository {
                 setPackage("com.joel.note")
                 type = asset.mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newRawUri("media", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         } else if (asset.sourceUrl.isNotBlank()) {

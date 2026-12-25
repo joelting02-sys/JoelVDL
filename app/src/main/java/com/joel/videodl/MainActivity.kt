@@ -309,8 +309,11 @@ class MainActivity : ComponentActivity() {
                         } else {
                             try {
                                 startActivity(i)
-                            } catch (_: Exception) {
-                                Toast.makeText(this, AppStrings.tr("JoelNote app not found", "未找到 JoelNote 应用"), Toast.LENGTH_SHORT).show()
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                Toast.makeText(this, AppStrings.tr("JoelNote unavailable; choose another app", "未找到 JoelNote，请选择其他应用"), Toast.LENGTH_LONG).show()
+                                shareAsset(asset)
+                            } catch (_: SecurityException) {
+                                Toast.makeText(this, AppStrings.tr("Cannot access this file; download it again", "无法读取文件，请重新下载后再试"), Toast.LENGTH_LONG).show()
                             }
                         }
                     },
